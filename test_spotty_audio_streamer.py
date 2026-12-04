@@ -258,6 +258,7 @@ class FakeSpottyCacheManager:
         cls.calls.append(
             {
                 "track_id": track_id,
+                "start_byte": start_byte,
                 "kwargs": dict(kwargs),
             }
         )
@@ -401,6 +402,39 @@ class SpottyAudioStreamerTests(unittest.TestCase):
 
         self.assertIs(subprocess.DEVNULL, calls[0]["stderr"])
         self.assertIs(subprocess.PIPE, calls[1]["stderr"])
+
+    def _seek_start_byte(self, range_begin, written, has_file_store=True, finished=False):
+        streamer = self.module.SpottyAudioStreamer(object())
+        streamer.set_track("track-1", 600)
+        existing = types.SimpleNamespace(
+            cond=threading.Condition(), start_byte=0, written_bytes=written,
+            is_finished=finished, error=False, aborted=False,
+            _file_store=object() if has_file_store else None,
+        )
+        original = FakeSpottyCacheManager.find_best_downloader
+        FakeSpottyCacheManager.find_best_downloader = classmethod(lambda cls, *a, **k: existing)
+        FakeSpottyCacheManager.calls = []
+        FakeSpottyCacheManager.downloader = existing
+        try:
+            streamer._get_or_start_downloader(streamer.get_stream_spec(), range_begin)
+        finally:
+            FakeSpottyCacheManager.find_best_downloader = original
+        return FakeSpottyCacheManager.calls[-1]["start_byte"]
+
+    def test_forward_seek_reuses_file_store_only_within_four_mib_of_written(self):
+        mib = 1024 * 1024
+        written = 10 * mib
+        # Any seek inside the written bytes reuses the downloader.
+        self.assertEqual(0, self._seek_start_byte(5 * mib, written))
+        self.assertEqual(0, self._seek_start_byte(written, written))
+        self.assertEqual(0, self._seek_start_byte(written + 4 * mib, written))
+        # A gap past 4 MiB starts a new downloader at the seek target.
+        self.assertEqual(written + 5 * mib, self._seek_start_byte(written + 5 * mib, written))
+        self.assertEqual(written + 60 * mib, self._seek_start_byte(written + 60 * mib, written))
+        # A finished downloader holds every byte.
+        self.assertEqual(0, self._seek_start_byte(written + 60 * mib, written, finished=True))
+        # The RAM-only buffer keeps the 2 MiB window.
+        self.assertEqual(written + 3 * mib, self._seek_start_byte(written + 3 * mib, written, False))
 
     def test_from_start_request_primes_real_pcm_before_first_chunk(self):
         streamer = self.module.SpottyAudioStreamer(object())
@@ -1082,6 +1116,46 @@ class SpottyAudioStreamerTests(unittest.TestCase):
             self.assertIsNone(mgr.find_best_downloader("t1", 0))
             self.assertIsNone(mgr.find_best_downloader("t1", 100))
             self.assertIs(dl, mgr.find_active_downloader("t1"))
+        finally:
+            mgr._instances.clear()
+            mgr._current_key = None
+
+    def test_find_best_downloader_prefers_written_coverage_over_later_start(self):
+        sys.modules.pop("spotty_cache", None)
+        import spotty_cache
+
+        wav_header, track_length = self.module.create_wav_header_for_duration(600)
+
+        def make(start_byte, written):
+            dl = spotty_cache.SpottyDownloader(
+                spotty=FakeSpotty([]), track_id="t1", duration_sec=600, start_byte=start_byte,
+                bitrate="320", normalization="off", volume=35,
+                wav_header=wav_header, track_length=track_length,
+            )
+            dl._download_loop = lambda: None
+            dl.start()
+            with dl.cond:
+                dl.written_bytes = written
+                dl.real_pcm_bytes = written
+                dl.last_progress_monotonic = time.monotonic()
+            return dl
+
+        mib = 1024 * 1024
+        early = make(0, 40 * mib)
+        late = make(30 * mib, 1 * mib)
+        mgr = spotty_cache.SpottyCacheManager
+        mgr._instances[("t1", 0)] = early
+        mgr._instances[("t1", 30 * mib)] = late
+        mgr._current_key = ("t1", 0)
+        try:
+            # late starts closer but holds only 31 MiB; early already holds 35 MiB.
+            self.assertIs(early, mgr.find_best_downloader("t1", 35 * mib))
+            # Both hold 30.5 MiB: the later start wins.
+            self.assertIs(late, mgr.find_best_downloader("t1", 30 * mib + mib // 2))
+            # Neither holds 50 MiB: the smaller gap past the written bytes wins.
+            self.assertIs(early, mgr.find_best_downloader("t1", 50 * mib))
+            late.written_bytes = 15 * mib
+            self.assertIs(late, mgr.find_best_downloader("t1", 50 * mib))
         finally:
             mgr._instances.clear()
             mgr._current_key = None
@@ -1955,19 +2029,32 @@ class SpottyBackpressureTests(unittest.TestCase):
 
         downloader = start()
         self.downloaders.append(downloader)
-        self._wait_paused(downloader)
+        # File-backed prebuffer drains past HIGH without pausing and keeps head intact.
+        self.assertTrue(
+            self._wait_until(lambda: downloader.written_bytes >= len(wav_header) + 1024 * 1024)
+        )
 
         with downloader.cond:
             self.assertEqual(0, downloader._trim_offset)
+            self.assertFalse(downloader._bp_paused)
             written = downloader.written_bytes
         self.assertEqual(wav_header, downloader.read_range(0, len(wav_header)))
-        self.assertEqual(written, len(downloader.read_range(0, written)))
+        self.assertEqual(min(written, 1048576), len(downloader.read_range(0, written)))
         with downloader.cond:
             self.assertGreaterEqual(downloader.written_bytes, self.HIGH)
         self.assertEqual(0, process.kill_calls)
-        # A paused-but-untrimmed prebuffer is reused, not discarded/restarted.
+        # An active untrimmed file-backed prebuffer is reused, not discarded/restarted.
         self.assertIs(downloader, start())
         self.assertFalse(downloader.aborted)
+
+        # Rolling-RAM fallback without a reader still pauses at HIGH with head intact.
+        ram_process = ChunkThenBlockingProcess(bytes(1024 * 1024))
+        ram_downloader, _, _ = self._make(SequenceSpotty([ram_process]), duration=300)
+        ram_downloader.start()
+        self._wait_paused(ram_downloader)
+        with ram_downloader.cond:
+            self.assertEqual(0, ram_downloader._trim_offset)
+            self.assertGreaterEqual(ram_downloader.written_bytes, self.HIGH)
 
     def test_abort_wakes_paused_writer_promptly(self):
         process = CountingFakeProcess(bytes(1024 * 1024))

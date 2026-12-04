@@ -91,6 +91,67 @@ class PlayQueueTests(unittest.TestCase):
                 self.assertEqual((None, None), playlist_next.parse_track_url(
                     f"http://127.0.0.1:52309/track/track-1/{token}"))
 
+    def _install_jsonrpc(self, players, position, items):
+        import json
+
+        calls = []
+
+        def execute(raw):
+            request = json.loads(raw)
+            calls.append((request["method"], request.get("params", {})))
+            method = request["method"]
+            if method == "Player.GetActivePlayers":
+                return json.dumps({"result": players})
+            if method == "Player.GetProperties":
+                return json.dumps({"result": {"position": position}})
+            if method == "Playlist.GetItems":
+                limits = request["params"].get("limits")
+                rows = items[limits["start"]:limits["end"]] if limits else items
+                return json.dumps({"result": {"items": rows}})
+            raise AssertionError(method)
+
+        def no_gui_playlist(*args):
+            raise AssertionError("xbmc.PlayList takes a GUI lock per row")
+
+        sys.modules["xbmc"].executeJSONRPC = execute
+        sys.modules["xbmc"].PlayList = no_gui_playlist
+        sys.modules.pop("playlist_next", None)
+        import playlist_next
+
+        return playlist_next, calls
+
+    def test_next_item_reads_two_rows_through_jsonrpc_for_the_audio_player(self):
+        url = "http://127.0.0.1:52309/track/t%d/1000ms.xwav"
+        items = [{"file": url % i, "artist": ["A%d" % i, "B"]} for i in range(5)]
+        playlist_next, calls = self._install_jsonrpc([{"type": "audio", "playerid": 0}], 2, items)
+
+        current, following = playlist_next.get_next_playlist_item()
+
+        self.assertEqual(url % 2, current["file"])
+        self.assertEqual(url % 3, following["file"])
+        self.assertEqual(["A3", "B"], following["artist"], "artist list keeps the list form")
+        get_items = [params for method, params in calls if method == "Playlist.GetItems"]
+        self.assertEqual([{"start": 2, "end": 4}], [params["limits"] for params in get_items])
+
+    def test_next_item_needs_an_active_audio_player(self):
+        items = [{"file": "http://127.0.0.1:52309/track/t/1000ms.xwav"}]
+        playlist_next, calls = self._install_jsonrpc([{"type": "video", "playerid": 1}], 0, items)
+
+        self.assertEqual((None, None), playlist_next.get_next_playlist_item())
+        self.assertNotIn("Playlist.GetItems", [method for method, _ in calls])
+
+    def test_playlist_track_ids_use_one_jsonrpc_call(self):
+        url = "http://127.0.0.1:52309/track/t%d/1000ms.xwav"
+        items = [{"file": url % i} for i in range(300)] + [{"file": "http://other/x.mp3"}]
+        playlist_next, calls = self._install_jsonrpc([], None, items)
+
+        ids = playlist_next.get_playlist_track_ids()
+
+        self.assertEqual({"t%d" % i for i in range(300)}, ids)
+        self.assertEqual(
+            [("Playlist.GetItems", {"playlistid": 0, "properties": ["file"]})], calls,
+        )
+
     # --- start_session / mark_original_complete ---------------------------------
 
     def test_start_session_marks_loading_when_playlist_has_multiple_pages(self):

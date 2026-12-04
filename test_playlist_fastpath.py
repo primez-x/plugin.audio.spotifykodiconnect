@@ -1303,20 +1303,24 @@ class PlaylistFastPathTests(unittest.TestCase):
         return content, key, writes
 
     def test_background_paging_writes_every_five_pages_and_at_end(self):
-        # 50 on the first page + 12 continuation pages.
-        spotify = FakeSpotify(RecordingPlayer.events, total=650)
+        # 50 on the first page + 11 continuation pages of 100 items each = 1150 items.
+        spotify = FakeSpotify(RecordingPlayer.events, total=1150)
         content, key, writes = self._run_playlist_continuation(spotify)
 
         self.assertEqual(3, len(writes), "pages 5 and 10 plus the final write")
         self.assertTrue(all(kwargs.get("mem_cache") is False for _keys, kwargs in writes))
-        # Only the chunk still filling is rewritten: 300 items -> chunk0,
-        # 550 -> chunk0 (now full) + chunk1, final 650 -> chunk1 only.
+        # Only the chunks touched since the previous flush are rewritten:
+        # 550 items -> chunk0 + chunk1, 1050 -> chunk1 + chunk2, final 1150 -> chunk2 only.
         self.assertEqual(
-            [[f"{key}.chunk0"], [f"{key}.chunk0", f"{key}.chunk1"], [f"{key}.chunk1"]],
+            [
+                [f"{key}.chunk0", f"{key}.chunk1"],
+                [f"{key}.chunk1", f"{key}.chunk2"],
+                [f"{key}.chunk2"],
+            ],
             [[k for k in keys if k != key] for keys, _kwargs in writes],
         )
         head, items = read_chunked(content.cache, key)
-        self.assertEqual(650, len(items))
+        self.assertEqual(1150, len(items))
         self.assertNotIn("items", head["tracks"])
         self.assertTrue(head["tracks"]["_dynamic_paging_complete"])
 
@@ -1386,6 +1390,94 @@ class PlaylistFastPathTests(unittest.TestCase):
             if key.startswith(self.plugin_content.DYNAMIC_PAGING_BUSY_PREFIX)
         ]
         self.assertEqual([], busy_props)
+
+    def _cache_listing(self, spotify, action, complete):
+        content = self.build_content(spotify)
+        content._PluginContent__win.properties.clear()
+        content._PluginContent__params = {"action": [action], "playlistid": ["playlist-1"]}
+        content._PluginContent__action = action
+        self.set_active_listing(content)
+        getattr(content, action)()
+        if complete:
+            DeferredThread.started_targets[0]()
+        DeferredThread.started_targets.clear()
+        RecordingPlayer.events.clear()
+        return content
+
+    @staticmethod
+    def _listing_writes(cache, key):
+        keys = [k for k, _kwargs in getattr(cache, "set_calls", [])]
+        keys += [k for written, _kwargs in getattr(cache, "set_many_log", []) for k in written]
+        return [k for k in keys if k == key or k.startswith(key + ".")]
+
+    def _stream_rows_content(self, spotify, action, cache):
+        content = self.build_content(spotify)
+        content.cache = cache
+        content._PluginContent__params = {
+            "action": [action], "playlistid": ["playlist-1"], "rows": ["stream"], "first": ["0"],
+        }
+        content._PluginContent__action = action
+        return content
+
+    def test_stream_rows_return_every_saved_track_without_cache_writes(self):
+        key = "spotify.savedtracks.user"
+        # case: (cached complete, total at fill time, requested pages)
+        cases = {
+            "complete": (True, 75, [(50, 0, "US")]),
+            "incomplete": (False, 75, [(50, 0, "US"), (50, 50, "US")]),
+            "changed": (True, 80, [(50, 0, "US"), (50, 50, "US")]),
+            "other source": (True, 75, [(50, 0, "US"), (50, 50, "US")]),
+        }
+        for case, (complete, total, requests) in cases.items():
+            with self.subTest(case=case):
+                spotify = SavedTracksSpotify(RecordingPlayer.events, saved_track_total=75)
+                cache = self._cache_listing(spotify, "browse_saved_tracks", complete).cache
+                spotify.saved_track_total = total
+                if case == "other source":
+                    cache.values[key][0]["_source"] = "v0-old"
+                before = self._listing_writes(cache, key)
+                spotify.saved_track_requests.clear()
+                content = self._stream_rows_content(spotify, "browse_saved_tracks", cache)
+
+                tracks = content._PluginContent__get_saved_tracks()
+
+                # The real checksum needs the first page in every case.
+                self.assertEqual(requests, sorted(spotify.saved_track_requests, key=lambda r: r[1]))
+                self.assertEqual([f"track-{i}" for i in range(total)], [t["id"] for t in tracks])
+                self.assertEqual(before, self._listing_writes(cache, key), "a queue fill never writes the listing")
+                self.assertEqual([], DeferredThread.started_targets)
+
+    def test_stream_rows_return_every_playlist_row_without_cache_writes(self):
+        key = "spotify.playlistdetails.playlist-1"
+        # case: (cached complete, requested pages)
+        cases = {
+            "complete": (True, []),
+            "incomplete": (False, ["fetch:50"]),
+            "changed": (True, ["fetch:0"]),
+            "other source": (True, ["fetch:0"]),
+        }
+        for case, (complete, fetches) in cases.items():
+            with self.subTest(case=case):
+                spotify = FakeSpotify(RecordingPlayer.events, total=75)
+                cache = self._cache_listing(spotify, "browse_playlist", complete).cache
+                if case == "changed":
+                    original = spotify.playlist
+                    spotify.playlist = lambda *a, **k: dict(original(*a, **k), snapshot_id="snapshot-2")
+                if case == "other source":
+                    cache.values[key][0]["_source"] = "v0-old"
+                before = self._listing_writes(cache, key)
+                content = self._stream_rows_content(spotify, "browse_playlist", cache)
+
+                details = content._PluginContent__get_playlist_details("playlist-1")
+
+                self.assertTrue(spotify.playlist_detail_requests, "the real checksum needs the summary")
+                self.assertEqual(fetches, RecordingPlayer.events)
+                self.assertEqual(
+                    [f"track-{i}" for i in range(75)], [t["id"] for t in details["tracks"]["items"]]
+                )
+                self.assertEqual(before, self._listing_writes(cache, key), "a queue fill never writes the listing")
+                self.assertEqual([], DeferredThread.started_targets)
+                RecordingPlayer.events.clear()
 
     def test_browse_saved_tracks_uses_first_page_and_hidden_continuation(self):
         events = RecordingPlayer.events
@@ -1565,6 +1657,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
         )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
+        )
 
         content.browse_category()
 
@@ -1581,6 +1676,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         rendered = []
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
+        )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
         )
 
         content.browse_category()
@@ -1619,6 +1717,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
         )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
+        )
 
         content.browse_playlists()
 
@@ -1654,6 +1755,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         rendered = []
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
+        )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
         )
 
         content.browse_playlists()
@@ -1692,6 +1796,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
         )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
+        )
 
         content.browse_category()
 
@@ -1706,6 +1813,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         rendered = []
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
+        )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
         )
 
         content.browse_playlists()
@@ -1739,6 +1849,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         rendered = []
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
+        )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
         )
 
         content.browse_playlists()
@@ -1794,6 +1907,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
         )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
+        )
 
         content.browse_category()
 
@@ -1832,6 +1948,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
         )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
+        )
 
         content.browse_playlists()
 
@@ -1845,6 +1964,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         rendered = []
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
+        )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
         )
 
         content.browse_new_releases()
@@ -1878,6 +2000,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
         )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
+        )
         cached_daylist = spotify_daylist()
         cached_daylist["name"] = "yesterday afternoon"
         cached_daylist["description"] = "Your day in a playlist."
@@ -1896,6 +2021,9 @@ class PlaylistFastPathTests(unittest.TestCase):
         rendered = []
         self.plugin_content.xbmcplugin.addDirectoryItem = (
             lambda handle, url, listitem, isFolder: rendered.append((url, listitem, isFolder))
+        )
+        self.plugin_content.xbmcplugin.addDirectoryItems = (
+            lambda handle, items, totalItems=None: rendered.extend(items)
         )
         cached_daylist = spotify_daylist()
         cached_daylist["description"] = "Your day in a playlist."

@@ -63,6 +63,9 @@ class FakeMonitor:
     def waitForAbort(self, timeout_in_secs):
         return False
 
+    def abortRequested(self):
+        return False
+
 
 class FakePlayer:
     pass
@@ -697,6 +700,63 @@ class SpotifyOSDPlayerMonitorTests(unittest.TestCase):
             service._MainService__on_spotify_playback_started("current")
         self.assertEqual([("next", 213.560)], calls)
 
+    def _prebuffer_waiter(self, main_service, token, playback):
+        """Start the prebuffer window wait with a one-minute slice; return (service, waiter, result)."""
+        reached = threading.Event()
+
+        def playback_time():
+            value = playback["time"]
+            reached.set()
+            return value
+
+        main_service.get_current_playback_time_seconds = playback_time
+        main_service.PREBUFFER_MAX_WAIT_SLICE_SECONDS = 60.0
+        service = object.__new__(main_service.MainService)
+        service._prebuffer_token = token
+        service._prebuffer_token_lock = threading.Lock()
+        service._prebuffer_cancel_event = threading.Event()
+        service._prebuffer_wake = threading.Condition()
+        service._prebuffer_wake_seq = 0
+        result = {}
+        waiter = _REAL_THREAD(
+            target=lambda: result.setdefault(
+                "opened", service._MainService__wait_for_prebuffer_window("next", 300.0, token, None)
+            ),
+            daemon=True,
+        )
+        waiter.start()
+        self.assertTrue(reached.wait(10))
+        return service, waiter, result
+
+    def test_prebuffer_wait_slice_is_at_most_two_seconds(self):
+        main_service = import_main_service({}, {"prebuffer_enabled": "true"})
+        self.assertLessEqual(main_service.PREBUFFER_MAX_WAIT_SLICE_SECONDS, 2.0)
+
+    def test_seek_into_last_45_seconds_wakes_prebuffer_wait_at_once(self):
+        main_service = import_main_service({}, {"prebuffer_enabled": "true"})
+        playback = {"time": 10.0}
+        service, waiter, result = self._prebuffer_waiter(main_service, 7, playback)
+        player = main_service._SpotifyOSDPlayerMonitor(on_seek=service._wake_prebuffer_waiters)
+
+        playback["time"] = 280.0
+        player.onPlayBackSeek(280000, 270000)
+        waiter.join(10)
+
+        # The one-minute slice cannot end inside join(10): only the seek wakes the wait.
+        self.assertFalse(waiter.is_alive())
+        self.assertTrue(result["opened"])
+
+    def test_cancel_wakes_prebuffer_wait_at_once(self):
+        main_service = import_main_service({}, {"prebuffer_enabled": "true"})
+        service, waiter, result = self._prebuffer_waiter(main_service, 1, {"time": 10.0})
+
+        with service._prebuffer_token_lock:
+            service._prebuffer_token += 1
+            service._cancel_prebuffer_waiters_locked()
+        waiter.join(10)
+
+        self.assertFalse(waiter.is_alive())
+        self.assertFalse(result["opened"])
 
 class ServiceCacheAndFanartTests(unittest.TestCase):
     def tearDown(self):
@@ -1352,8 +1412,9 @@ class SpotifyAutoplayGatingTests(unittest.TestCase):
                 added.append((url, li))
 
         class _ListItem:
-            def __init__(self, label=""):
+            def __init__(self, label="", offscreen=False):
                 self.label = label
+                self.offscreen = offscreen
                 self.props = {}
                 self.info = {}
                 self.art = {}

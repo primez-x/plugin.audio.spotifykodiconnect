@@ -28,6 +28,7 @@ from spotty_audio_streamer import (
     SpottyStreamSpec,
     create_wav_header_for_duration,
 )
+import utils
 from utils import ADDON_ID, ADDON_WINDOW_ID, LOGDEBUG, get_valid_cached_auth_token, log_msg
 from xbmc import LOGWARNING
 
@@ -35,12 +36,23 @@ _settings_cache = {
     "bitrate": "320",
     "normalization": "auto",
     "last_update_time": 0.0,
+    "addon": None,
 }
 _settings_cache_lock = threading.Lock()
-_SETTINGS_CACHE_TTL = 1.0  # Cache for 1 second
+_SETTINGS_CACHE_TTL = 60.0  # Invalidated immediately via onSettingsChanged
 NATURAL_HANDOFF_REMAINING_SECONDS = 8.0
 INITIALIZATION_WAIT_SECONDS = STARTUP_REAL_PCM_WAIT_SECONDS + 2.0
 HEALTHY_PROGRESS_MAX_IDLE_SECONDS = 15.0
+
+
+def invalidate_stream_settings_cache() -> None:
+    with _settings_cache_lock:
+        _settings_cache["last_update_time"] = 0.0
+        _settings_cache["addon"] = None
+
+
+if callable(getattr(utils, "register_settings_changed_callback", None)):
+    utils.register_settings_changed_callback(invalidate_stream_settings_cache)
 
 
 def _get_current_stream_settings():
@@ -50,13 +62,19 @@ def _get_current_stream_settings():
     """
     global _settings_cache, _settings_cache_lock
 
-    current_time = time.time()
+    current_time = time.monotonic()
     with _settings_cache_lock:
-        if current_time - _settings_cache["last_update_time"] < _SETTINGS_CACHE_TTL:
+        if (
+            _settings_cache["last_update_time"] > 0.0
+            and current_time - _settings_cache["last_update_time"] < _SETTINGS_CACHE_TTL
+        ):
             return _settings_cache["bitrate"], _settings_cache["normalization"]
 
         try:
-            addon = xbmcaddon.Addon(id=ADDON_ID)
+            addon = _settings_cache["addon"]
+            if addon is None:
+                addon = xbmcaddon.Addon(id=ADDON_ID)
+                _settings_cache["addon"] = addon
             bitrate_raw = (addon.getSetting("spotify_bitrate") or "320").strip()
             bitrate = bitrate_raw if bitrate_raw in ("96", "160", "320") else "320"
             norm = (addon.getSetting("spotify_normalization") or "auto").strip().lower()
@@ -1270,8 +1288,9 @@ class HTTPSpottyAudioStreamer:
                 bottle.response.status = 401
                 return "Unauthorized"
 
-            # Create Spotify client
-            sp = spotipy.Spotify(auth=token)
+            # Create Spotify client backed by shared keep-alive session
+            factory = getattr(utils, "create_spotify_client", None)
+            sp = factory(spotipy, token) if callable(factory) else spotipy.Spotify(auth=token)
 
             # Check if track is currently liked
             result = sp.current_user_saved_tracks_contains([track_id])

@@ -86,19 +86,28 @@ class SimpleCacheTests(unittest.TestCase):
         self.assertEqual({"a": 1}, self.cache.get("small", checksum="c"))
 
     def test_db_only_entry_skips_window_property(self):
-        _Window.props["big"] = "stale"
         self.cache.set("big", {"items": list(range(5))}, checksum="c", mem_cache=False)
-        self.assertNotIn("big", _Window.props, "stale mirror must be dropped")
+        self.assertNotIn("big", _Window.props, "DB-only write must not populate WINDOW_HOME")
         self.assertEqual(
             {"items": list(range(5))}, self.cache.get("big", checksum="c", mem_cache=False)
         )
         self.assertNotIn("big", _Window.props, "DB read must not repopulate the mirror")
+        # Confirm mem_cache=False never invokes clearProperty on WINDOW_HOME.
+        cleared = []
+        real_clear = self.cache._win.clearProperty
+        self.cache._win.clearProperty = lambda key: (cleared.append(key), real_clear(key))
+        try:
+            self.cache.set("spotify.relation.savedtrack.u.t1", "1", checksum="c", mem_cache=False)
+        finally:
+            self.cache._win.clearProperty = real_clear
+        self.assertEqual([], cleared)
 
     def test_db_only_checksum_mismatch_misses(self):
         self.cache.set("big", [1], checksum="c1", mem_cache=False)
         self.assertIsNone(self.cache.get("big", checksum="c2", mem_cache=False))
 
-    def test_execute_sql_closes_connection(self):
+    def test_execute_sql_reuses_thread_local_connection_until_close(self):
+        opened = []
         closed = []
         real_get_database = self.cache._get_database
 
@@ -116,10 +125,17 @@ class SimpleCacheTests(unittest.TestCase):
                 closed.append(True)
                 self.conn.close()
 
-        self.cache._get_database = lambda: _Tracking(real_get_database())
+        def _open():
+            opened.append(True)
+            return _Tracking(real_get_database())
+
+        self.cache._get_database = _open
         self.cache.set("k", [1, 2], checksum="c", mem_cache=False)
         self.assertEqual([1, 2], self.cache.get("k", checksum="c", mem_cache=False))
-        self.assertGreaterEqual(len(closed), 2, "each query must close its connection")
+        self.assertEqual(1, len(opened), "queries on the same thread reuse one connection")
+        self.assertEqual(0, len(closed), "persistent connection stays open until close()")
+        self.cache.close()
+        self.assertEqual(1, len(closed), "close() closes the thread-local connection")
 
     def test_execute_sql_handles_unavailable_database(self):
         self.cache._get_database = lambda: None
@@ -162,11 +178,10 @@ class SimpleCacheTests(unittest.TestCase):
         opened = self._count_connections()
         self.cache.set_many({f"k{i}": str(i) for i in range(600)}, checksum="c", mem_cache=False)
         self.assertEqual(1, len(opened), "set_many must write all rows over one connection")
-        del opened[:]
         result = self.cache.get_many([f"k{i}" for i in range(600)], checksum="c", mem_cache=False)
         self.assertEqual(600, len(result))
         self.assertEqual("599", result["k599"])
-        self.assertEqual(1, len(opened), "get_many must read all rows over one connection")
+        self.assertEqual(1, len(opened), "get_many reuses the thread-local connection")
 
     def test_get_many_serves_memory_hits_without_database(self):
         self.cache.set_many({"a": "1", "b": "2"}, checksum="c")
@@ -220,9 +235,11 @@ class SimpleCacheTests(unittest.TestCase):
         now = int(time.time())
         self._insert_rows(
             [("spotify.relation.x.%05d" % i, now - 10, '"1"', 1) for i in range(4000)]
+            + [("expired-mirrored", now - 10, '"1"', 1)]
             + [("still-live", now + 3600, '"1"', 1)]
         )
-        _Window.props["spotify.relation.x.00007"] = "expired mirror"
+        _Window.props["expired-mirrored"] = "expired mirror"
+        _Window.props["spotify.relation.x.00007"] = "db-only untouched"
         statements = []
         opened = []
         real_get_database = self.cache._get_database
@@ -241,12 +258,13 @@ class SimpleCacheTests(unittest.TestCase):
         self.assertEqual(1, sum("DELETE FROM simplecache" in sql for sql in statements))
         self.cache._get_database = real_get_database
         self.assertEqual(2, self._count_rows())
-        self.assertNotIn("spotify.relation.x.00007", _Window.props)
+        self.assertNotIn("expired-mirrored", _Window.props)
+        self.assertIn("spotify.relation.x.00007", _Window.props, "DB-only prefixes skip clearProperty")
         self.assertIn("live", _Window.props, "live mirrors survive the cleanup")
         self.assertEqual({}, self.cache.get_many(["spotify.relation.x.00001"]))
         self.assertTrue(_Window.props.get("simplecache.clean.lastexecuted"))
         self.assertNotIn("simplecachecleanbusy", _Window.props)
-        self.assertEqual([], self.simplecache.SimpleCache._busy_tasks)
+        self.assertEqual([], self.cache._busy_tasks)
 
     def test_cleanup_busy_elsewhere_does_not_leave_a_busy_task(self):
         """A process crossing the 4 h mark while another cleans must not hang in close()."""
@@ -257,7 +275,8 @@ class SimpleCacheTests(unittest.TestCase):
         ).isoformat()
         _Window.props["simplecachecleanbusy"] = "busy"
         cache = self.simplecache.SimpleCache("plugin.test")
-        self.assertEqual([], self.simplecache.SimpleCache._busy_tasks)
+        cache.check_cleanup()
+        self.assertEqual([], cache._busy_tasks)
         sleeps = []
 
         def _sleep(ms):
@@ -276,7 +295,7 @@ class SimpleCacheTests(unittest.TestCase):
         self.cache._run_on_database = _boom
         with self.assertRaises(RuntimeError):
             self.cache._do_cleanup()
-        self.assertEqual([], self.simplecache.SimpleCache._busy_tasks)
+        self.assertEqual([], self.cache._busy_tasks)
         self.assertNotIn("simplecachecleanbusy", _Window.props)
 
     def test_set_failure_releases_busy_task(self):
@@ -286,7 +305,7 @@ class SimpleCacheTests(unittest.TestCase):
         self.cache._set_db_cache = _boom
         with self.assertRaises(RuntimeError):
             self.cache.set("k", "v", mem_cache=False)
-        self.assertEqual([], self.simplecache.SimpleCache._busy_tasks)
+        self.assertEqual([], self.cache._busy_tasks)
 
     # -- vacuum -------------------------------------------------------------
 
@@ -342,12 +361,16 @@ class SimpleCacheTests(unittest.TestCase):
         return os.path.join(self.tmp, "simplecache.db")
 
     def test_plugin_close_skips_wal_checkpoint_while_service_keeps_a_connection(self):
-        self.cache.set("k0", "v", mem_cache=False)
+        plugin_cache = self.simplecache.SimpleCache("plugin.test")
+        plugin_cache.set("k0", "v", mem_cache=False)
+        plugin_cache.close()
         self.assertFalse(os.path.exists(self._dbfile() + "-wal"), "last close checkpoints")
         keepalive = self.simplecache.WalKeepAlive("plugin.test")
         self.assertTrue(keepalive.refresh())
         try:
-            self.cache.set("k1", "v", mem_cache=False)
+            plugin_cache = self.simplecache.SimpleCache("plugin.test")
+            plugin_cache.set("k1", "v", mem_cache=False)
+            plugin_cache.close()
             self.assertTrue(
                 os.path.exists(self._dbfile() + "-wal"),
                 "with a held connection a plugin close must not checkpoint/delete the WAL",
@@ -360,6 +383,7 @@ class SimpleCacheTests(unittest.TestCase):
                 )
             self.assertLess(os.path.getsize(self._dbfile() + "-wal"), 8 * 1024 * 1024)
             self.assertEqual(blob, self.cache.get("big2999", mem_cache=False))
+            self.cache.close()
         finally:
             keepalive.close()
         self.assertFalse(os.path.exists(self._dbfile() + "-wal"))
@@ -430,6 +454,129 @@ class SimpleCacheTests(unittest.TestCase):
         if os.path.exists(dbfile + "-wal"):
             with open(dbfile + "-wal", "rb") as handle:
                 self.assertFalse(handle.read().startswith(b"stale wal"))
+
+    def _inode(self, suffix=""):
+        return os.stat(self._dbfile() + suffix).st_ino
+
+    def test_missing_table_is_recreated_in_place_while_another_process_holds_the_wal(self):
+        import sqlite3
+
+        self.cache.set("k", "v", mem_cache=False)
+        holder = sqlite3.connect(self._dbfile(), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("DROP TABLE simplecache")
+        holder.execute("CREATE TABLE other(x)")
+        holder.execute("INSERT INTO other VALUES (1)")
+        db_inode, wal_inode = self._inode(), self._inode("-wal")
+
+        self.cache.set("k2", "v2", mem_cache=False)
+
+        self.assertEqual("v2", self.cache.get("k2", mem_cache=False))
+        self.assertEqual((db_inode, wal_inode), (self._inode(), self._inode("-wal")))
+        self.assertEqual([(1,)], holder.execute("SELECT x FROM other").fetchall())
+
+    def test_missing_table_is_recreated_for_batch_reads_and_writes(self):
+        import sqlite3
+
+        self.cache.set("k", "v", mem_cache=False)
+        holder = sqlite3.connect(self._dbfile(), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("DROP TABLE simplecache")
+        db_inode = self._inode()
+
+        self.assertEqual({}, self.cache.get_many(["k"], mem_cache=False))
+        self.cache.set_many({"a": [1], "b": [2]}, mem_cache=False)
+
+        self.assertEqual({"a": [1], "b": [2]}, self.cache.get_many(["a", "b"], mem_cache=False))
+        self.assertEqual(db_inode, self._inode())
+
+    def test_confirmed_mid_query_corruption_recreates_the_database(self):
+        import sqlite3
+
+        self.cache.set("k", "v", mem_cache=False)
+        real_connect = self.simplecache.sqlite3.connect
+        calls = []
+
+        class _Damaged:
+            def execute(self, sql, *args):
+                assert sql == "PRAGMA quick_check(1)", sql
+                return types.SimpleNamespace(fetchone=lambda: ("Page 3: btreeInitPage() returns error code 11",))
+
+            def close(self):
+                pass
+
+        def connect(*args, **kwargs):
+            if len(calls) == 1 and not getattr(connect, "checked", False):
+                connect.checked = True
+                return _Damaged()
+            return real_connect(*args, **kwargs)
+
+        def query(connection):
+            calls.append(1)
+            if len(calls) == 1:
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            return connection.execute("SELECT COUNT(*) FROM simplecache").fetchone()[0]
+
+        self.simplecache.sqlite3.connect = connect
+        try:
+            self.assertEqual(0, self.cache._run_on_database(query), "the retry runs on a new file")
+        finally:
+            self.simplecache.sqlite3.connect = real_connect
+        self.assertEqual(2, len(calls))
+        self.assertIsNone(self.cache.get("k", mem_cache=False))
+        self.cache.set("k2", "v2", mem_cache=False)
+        self.assertEqual("v2", self.cache.get("k2", mem_cache=False))
+
+    def test_transient_mid_query_errors_never_delete_the_database(self):
+        import sqlite3
+
+        self.cache.set("k", "v", mem_cache=False)
+        db_inode = self._inode()
+        for error in (
+            sqlite3.OperationalError("disk I/O error"),
+            sqlite3.OperationalError("unable to open database file"),
+            sqlite3.DatabaseError("database disk image is malformed"),
+        ):
+            with self.subTest(error=str(error)):
+                calls = []
+
+                def query(connection):
+                    calls.append(1)
+                    if len(calls) == 1:
+                        raise error
+                    return connection.execute("SELECT data FROM simplecache WHERE id='k'").fetchone()
+
+                result = self.cache._run_on_database(query)
+                self.assertEqual(db_inode, self._inode())
+                self.assertEqual("v", self.cache.get("k", mem_cache=False))
+                if isinstance(error, sqlite3.OperationalError):
+                    self.assertIsNone(result, "an I/O error is a cache miss, not a retry")
+                else:
+                    # quick_check passes, so the query runs again on a fresh connection.
+                    self.assertEqual(2, len(calls))
+                    self.assertIsNotNone(result)
+
+    def test_open_time_errors_other_than_corruption_keep_the_database(self):
+        import sqlite3
+
+        self.cache.set("k", "v", mem_cache=False)
+        db_inode = self._inode()
+        real_connect = self.simplecache.sqlite3.connect
+
+        class _Unreadable:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("disk I/O error")
+
+            def close(self):
+                pass
+
+        self.simplecache.sqlite3.connect = lambda *a, **k: _Unreadable()
+        try:
+            self.assertIsNone(self.cache._get_database())
+        finally:
+            self.simplecache.sqlite3.connect = real_connect
+        self.assertEqual(db_inode, self._inode())
+        self.assertEqual("v", self.cache.get("k", mem_cache=False))
 
     def test_many_methods_handle_unavailable_database(self):
         self.cache._get_database = lambda: None

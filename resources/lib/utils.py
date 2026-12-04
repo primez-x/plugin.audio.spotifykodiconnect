@@ -2,10 +2,11 @@ import os
 import platform
 import signal
 import sys
+import threading
 import time
 import unicodedata
 import traceback
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Callable, Dict, List, Tuple, Union
 
 import xbmc
 import xbmcaddon
@@ -17,7 +18,12 @@ DEBUG = False
 DEBUG_SETTING_ID = "debug_logging"
 _DEBUG_SETTING_VALUE = None
 _DEBUG_SETTING_CHECKED_AT = 0.0
-_DEBUG_SETTING_TTL = 30.0
+_DEBUG_SETTING_TTL = 60.0
+_CACHED_ADDON = None
+_SETTINGS_LOCK = threading.Lock()
+_SETTINGS_CALLBACKS: List[Callable[[], None]] = []
+_SHARED_SESSION = None
+_SHARED_SESSION_LOCK = threading.Lock()
 
 ADDON_ID = "plugin.audio.spotifykodiconnect"
 ADDON_DATA_PATH = xbmcvfs.translatePath(f"special://profile/addon_data/{ADDON_ID}")
@@ -45,6 +51,129 @@ KODI_PROPERTY_RATE_LIMITED_UNTIL = "Spotify.RateLimitedUntil"
 KODI_PROPERTY_AUTH_RENEW_FAILING = "Spotify.AuthRenewFailing"
 
 
+def get_addon():
+    """Return a cached xbmcaddon.Addon handle for this add-on."""
+    global _CACHED_ADDON
+    addon = _CACHED_ADDON
+    if addon is None:
+        with _SETTINGS_LOCK:
+            if _CACHED_ADDON is None:
+                _CACHED_ADDON = xbmcaddon.Addon(id=ADDON_ID)
+            addon = _CACHED_ADDON
+    return addon
+
+
+def refresh_addon():
+    """Open a fresh add-on handle, cache the handle, and return the handle.
+
+    Each plugin run calls this function once. With reuselanguageinvoker, the plugin
+    interpreter survives between runs and gets no onSettingsChanged call, and Kodi
+    reloads settings only for the first registered handle. The service keeps the
+    cached handle until Monitor.onSettingsChanged.
+    """
+    global _CACHED_ADDON, _DEBUG_SETTING_VALUE, _DEBUG_SETTING_CHECKED_AT
+    addon = xbmcaddon.Addon(id=ADDON_ID)
+    with _SETTINGS_LOCK:
+        _CACHED_ADDON = addon
+        _DEBUG_SETTING_VALUE = None
+        _DEBUG_SETTING_CHECKED_AT = 0.0
+    return addon
+
+
+def register_settings_changed_callback(callback: Callable[[], None]) -> None:
+    with _SETTINGS_LOCK:
+        if callback not in _SETTINGS_CALLBACKS:
+            _SETTINGS_CALLBACKS.append(callback)
+
+
+def invalidate_settings_cache() -> None:
+    """Drop cached settings/addon handles (called from Monitor.onSettingsChanged)."""
+    global _DEBUG_SETTING_VALUE, _DEBUG_SETTING_CHECKED_AT, _CACHED_ADDON
+    with _SETTINGS_LOCK:
+        _DEBUG_SETTING_VALUE = None
+        _DEBUG_SETTING_CHECKED_AT = 0.0
+        _CACHED_ADDON = None
+        callbacks = list(_SETTINGS_CALLBACKS)
+    for callback in callbacks:
+        try:
+            callback()
+        except Exception:
+            pass
+
+
+def get_shared_requests_session(spotipy_module=None):
+    """Return a module-level keep-alive requests.Session whose close() is a no-op."""
+    global _SHARED_SESSION
+    session = _SHARED_SESSION
+    if session is not None:
+        return session
+    with _SHARED_SESSION_LOCK:
+        if _SHARED_SESSION is None:
+            import requests
+
+            class _SharedRequestsSession(requests.Session):
+                def close(self):
+                    # Kept open across Spotify client instances until explicit shutdown.
+                    pass
+
+                def force_close(self):
+                    super().close()
+
+            session = _SharedRequestsSession()
+            retry_cls = None
+            if spotipy_module is not None:
+                util_mod = getattr(spotipy_module, "util", None)
+                retry_cls = getattr(util_mod, "Retry", None)
+            if retry_cls is None:
+                try:
+                    from spotipy.util import Retry as retry_cls
+                except Exception:
+                    retry_cls = None
+            if retry_cls is not None:
+                retry = retry_cls(
+                    total=3,
+                    connect=0,
+                    read=False,
+                    allowed_methods=frozenset(["GET"]),
+                    raise_on_status=False,
+                    status=3,
+                    backoff_factor=0.3,
+                    status_forcelist=(429, 500, 502, 503, 504),
+                )
+                adapter = requests.adapters.HTTPAdapter(
+                    max_retries=retry, pool_connections=8, pool_maxsize=8
+                )
+            else:
+                adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8)
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            _SHARED_SESSION = session
+        return _SHARED_SESSION
+
+
+def close_shared_requests_session() -> None:
+    """Close the shared keep-alive HTTP session during service shutdown."""
+    global _SHARED_SESSION
+    with _SHARED_SESSION_LOCK:
+        session = _SHARED_SESSION
+        _SHARED_SESSION = None
+    if session is not None:
+        try:
+            session.force_close()
+        except Exception:
+            pass
+
+
+def create_spotify_client(spotipy_module, auth: str):
+    """Construct spotipy.Spotify with the shared keep-alive session."""
+    try:
+        session = get_shared_requests_session(spotipy_module)
+        return spotipy_module.Spotify(auth=auth, requests_session=session)
+    except TypeError:
+        # Lightweight test stubs accept only auth.
+        return spotipy_module.Spotify(auth=auth)
+
+
 def _debug_logging_enabled() -> bool:
     global _DEBUG_SETTING_VALUE, _DEBUG_SETTING_CHECKED_AT
     if DEBUG:
@@ -55,7 +184,7 @@ def _debug_logging_enabled() -> bool:
         return _DEBUG_SETTING_VALUE
 
     try:
-        addon = xbmcaddon.Addon(id=ADDON_ID)
+        addon = get_addon()
         _DEBUG_SETTING_VALUE = (addon.getSetting(DEBUG_SETTING_ID) or "").strip().lower() == "true"
     except Exception:
         _DEBUG_SETTING_VALUE = False
@@ -106,7 +235,7 @@ def get_username() -> str:
     Treat a missing value as empty instead of raising so callers can still
     show generic messages without failing.
     """
-    addon = xbmcaddon.Addon(id=ADDON_ID)
+    addon = get_addon()
     return addon.getSetting("username") or ""
 
 

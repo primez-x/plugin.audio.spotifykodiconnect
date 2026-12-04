@@ -98,6 +98,7 @@ def _play_and_load_list(query, listing, track_id, duration_ms, position, size, p
             play_queue.mark_original_complete(owner)
             return
         waited += 100
+    # Hold session_guard across both queue edits, so a second click cannot mix two queues.
     with play_queue.session_guard(owner) as window:
         if window is None:
             return

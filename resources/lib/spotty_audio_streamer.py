@@ -24,6 +24,9 @@ _PCM_BYTES_PER_SEC = 176400  # 44.1 kHz * 2 ch * 2 bytes/sample
 _WAV_HEADER_SIZE = 44
 _PCM_FRAME_BYTES = 4
 _THROTTLE_LEAD_BYTES = 2097152
+# A forward seek reuses a downloader only up to this distance past the written bytes.
+# A larger gap can outlast STARTUP_REAL_PCM_WAIT_SECONDS on ARM boxes and slow links.
+_FILE_STORE_SEEK_REUSE_BYTES = 4 * 1024 * 1024
 STARTUP_REAL_PCM_WAIT_SECONDS = 15.0
 
 # Maximum bytes of PCM silence to pad at the end of a stream when spotty exits
@@ -101,6 +104,7 @@ class SpottyAudioStreamer:
 
         self.__notify_track_finished: Callable[[str], None] = lambda x: None
         self.__terminate_generation = 0
+        self.__terminate_cond = threading.Condition()
 
         # Streaming settings — updated by the HTTP layer before each track.
         self.normalization_gain_type: str = _DEFAULT_GAIN_TYPE
@@ -291,7 +295,9 @@ class SpottyAudioStreamer:
 
     def terminate_stream(self) -> bool:
         """Signal the current generator to stop."""
-        self.__terminate_generation += 1
+        with self.__terminate_cond:
+            self.__terminate_generation += 1
+            self.__terminate_cond.notify_all()
         from spotty_cache import SpottyCacheManager
 
         SpottyCacheManager.notify_readers()
@@ -309,29 +315,47 @@ class SpottyAudioStreamer:
         range_begin: int,
         stream_generation=None,
     ):
-        from spotty_cache import SpottyCacheManager
+        import spotty_cache
+
+        SpottyCacheManager = spotty_cache.SpottyCacheManager
 
         if stream_generation is None:
             stream_generation = self.__terminate_generation
         if self._is_terminated(stream_generation):
             return None
         track_id = stream_spec.track_id
-        downloader = SpottyCacheManager.find_best_downloader(
-            track_id, range_begin, stream_spec, self.__spotty,
-        )
+        identity_reader = getattr(spotty_cache, "_account_identity", None)
+        if callable(identity_reader):
+            identity = identity_reader(self.__spotty)
+            downloader = SpottyCacheManager.find_best_downloader(
+                track_id, range_begin, stream_spec, self.__spotty,
+                account_identity=identity,
+            )
+        else:
+            identity = None
+            downloader = SpottyCacheManager.find_best_downloader(
+                track_id, range_begin, stream_spec, self.__spotty,
+            )
 
         start_byte = range_begin
-        if downloader is not None and not (
-            range_begin > downloader.start_byte + downloader.written_bytes + 2097152
-            and not downloader.is_finished
-        ):
-            start_byte = downloader.start_byte
+        if downloader is not None:
+            with downloader.cond:
+                dl_start = downloader.start_byte
+                dl_written = downloader.written_bytes
+                dl_finished = downloader.is_finished
+                dl_healthy = not downloader.error and not downloader.aborted
+                has_file_store = getattr(downloader, "_file_store", None) is not None
+            reuse_window = _FILE_STORE_SEEK_REUSE_BYTES if (has_file_store and dl_healthy) else 2097152
+            if dl_finished or range_begin <= dl_start + dl_written + reuse_window:
+                start_byte = dl_start
+        extra_kwargs = {"account_identity": identity} if callable(identity_reader) else {}
         return SpottyCacheManager.get_or_start(
             self.__spotty, track_id, stream_spec.track_duration, start_byte,
             stream_spec.bitrate, stream_spec.normalization_gain_type,
             stream_spec.initial_volume, stream_spec.wav_header, stream_spec.track_length,
             request_byte=range_begin,
             cancelled=lambda: self._is_terminated(stream_generation),
+            **extra_kwargs,
         )
 
     def _startup_failed_before_real_pcm(
@@ -619,7 +643,7 @@ class SpottyAudioStreamer:
                             bytes_sent=bytes_sent,
                         )
                     # Throttle to real-time rate after the initial burst window.
-                    # Sleep in 100 ms increments so terminate signals are honoured quickly.
+                    # Wait on __terminate_cond so terminate signals wake immediately.
                     if stream_start_time is not None:
                         elapsed = time.monotonic() - stream_start_time
                         budget = elapsed * _PCM_BYTES_PER_SEC + _THROTTLE_LEAD_BYTES
@@ -627,10 +651,12 @@ class SpottyAudioStreamer:
                         if stream_position > budget:
                             sleep_needed = (stream_position - budget) / _PCM_BYTES_PER_SEC
                             sleep_end = time.monotonic() + sleep_needed
-                            while time.monotonic() < sleep_end and not self._is_terminated(
-                                stream_generation
-                            ):
-                                time.sleep(0.1)
+                            with self.__terminate_cond:
+                                while not self._is_terminated(stream_generation):
+                                    remaining_sleep = sleep_end - time.monotonic()
+                                    if remaining_sleep <= 0:
+                                        break
+                                    self.__terminate_cond.wait(remaining_sleep)
                 elif is_finished:
                     break
 

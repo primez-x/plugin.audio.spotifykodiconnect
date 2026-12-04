@@ -76,11 +76,13 @@ PREBUFFER_RELEASE_DELAY_STEP_UP = 2.0
 PREBUFFER_RELEASE_DELAY_STEP_DOWN = 0.5
 PREBUFFER_START_REMAINING_SECONDS = 45.0
 PREBUFFER_REMAINING_POLL_SECONDS = 1.0
+# A seek can move playback into the prebuffer window, so one wait slice stays short.
+PREBUFFER_MAX_WAIT_SLICE_SECONDS = 2.0
 TOKEN_RENEW_BACKOFF_INITIAL_SECS = 5.0
 TOKEN_RENEW_BACKOFF_MAX_SECS = 300.0
-# The plugin cache is compacted (VACUUM) only from the service: checked about
-# once an hour, run at most weekly (see SimpleCache.vacuum_if_due) and never
-# while Kodi is playing.
+# The plugin cache is cleaned and compacted (VACUUM) only from the service
+# while Kodi is idle.
+CACHE_CLEANUP_CHECK_EVERY_LOOPS = 100
 CACHE_VACUUM_CHECK_EVERY_LOOPS = 600
 CACHE_KEEPALIVE_CHECK_EVERY_LOOPS = 10
 
@@ -108,6 +110,13 @@ def _prebuffer_start_ready(remaining_seconds, source_released: bool) -> bool:
     )
 
 
+def _create_spotify_client(token: str):
+    factory = getattr(utils, "create_spotify_client", None)
+    if callable(factory):
+        return factory(spotipy, token)
+    return spotipy.Spotify(auth=token)
+
+
 class _SpotifyOSDServiceMonitor(xbmc.Monitor):
     """Receives inter-addon notifications so the service can act on skin-triggered events.
 
@@ -119,6 +128,11 @@ class _SpotifyOSDServiceMonitor(xbmc.Monitor):
       Other.SetLiked   – sent by the plugin's toggle_liked with the new liked
                          state, so only the service writes the heart icon.
     """
+
+    def onSettingsChanged(self) -> None:
+        invalidator = getattr(utils, "invalidate_settings_cache", None)
+        if callable(invalidator):
+            invalidator()
 
     def onNotification(self, sender: str, method: str, data: str) -> None:
         if sender == "plugin.audio.spotifykodiconnect" and method == "Other.ToggleLike":
@@ -152,7 +166,7 @@ class _SpotifyOSDServiceMonitor(xbmc.Monitor):
             # The API call below confirms the change; reverted on failure.
             set_current_track_liked(track_id, not currently_liked)
 
-            sp = spotipy.Spotify(auth=token)
+            sp = _create_spotify_client(token)
             try:
                 if currently_liked:
                     sp.current_user_saved_tracks_delete([track_id])
@@ -186,8 +200,11 @@ def _clear_artist_fanart_rotation() -> None:
 
 
 def _set_or_clear(win, key: str, value) -> None:
-    if value:
-        win.setProperty(key, str(value))
+    new_val = str(value) if value else ""
+    if (win.getProperty(key) or "") == new_val:
+        return
+    if new_val:
+        win.setProperty(key, new_val)
     else:
         win.clearProperty(key)
 
@@ -280,20 +297,21 @@ def _read_player_queue_owner(track_id: str) -> str:
     return owner
 
 
-def _read_confirmed_spotify_track_duration(track_id: str) -> float:
-    try:
-        current_item, _next_item = get_next_playlist_item()
-        current_id, current_duration = parse_track_url((current_item or {}).get("file") or "")
-        if current_id == track_id and current_duration is not None:
-            return current_duration
-    except Exception:
-        pass
-
+def _read_confirmed_spotify_track_duration(track_id: str, current_item=None) -> float:
     for label in PLAYER_FILE_LABELS:
         file_path = (xbmc.getInfoLabel(label) or "").strip()
         current_id, current_duration = parse_track_url(file_path)
         if current_id == track_id and current_duration is not None:
             return current_duration
+
+    try:
+        if current_item is None:
+            current_item, _next_item = get_next_playlist_item()
+        current_id, current_duration = parse_track_url((current_item or {}).get("file") or "")
+        if current_id == track_id and current_duration is not None:
+            return current_duration
+    except Exception:
+        pass
 
     return 0
 
@@ -386,14 +404,15 @@ def _restore_now_playing_tag(track_id: str, track: dict) -> bool:
     return True
 
 
-def _queued_artist_fanart(track_id: str) -> str:
+def _queued_artist_fanart(track_id: str, current_item=None) -> str:
     """artist.fanart the plugin set on the playing ListItem, if any."""
     try:
         if (xbmc.getInfoLabel("MusicPlayer.Property(spotifytrackid)") or "") in ("", track_id):
             url = _decode_kodi_image_url(xbmc.getInfoLabel("Player.Art(artist.fanart)"))
             if url:
                 return url
-        current_item, _next_item = get_next_playlist_item()
+        if current_item is None:
+            current_item, _next_item = get_next_playlist_item()
         current_id, _duration = parse_track_url((current_item or {}).get("file") or "")
         if current_id == track_id:
             art = (current_item or {}).get("art") or {}
@@ -402,6 +421,30 @@ def _queued_artist_fanart(track_id: str) -> str:
     except Exception as exc:
         log_exception(exc, "reading queued artist fanart")
     return ""
+
+
+def _cleanup_plugin_cache_if_due() -> bool:
+    """Drop expired entries from the plugin's simplecache when due and Kodi is idle."""
+    if _is_kodi_playing():
+        return False
+    cache = None
+    try:
+        import simplecache
+
+        cache = simplecache.SimpleCache(ADDON_ID)
+        if _is_kodi_playing():
+            return False
+        cache.check_cleanup()
+        return True
+    except Exception as exc:
+        log_exception(exc, "plugin cache cleanup")
+        return False
+    finally:
+        if cache is not None:
+            try:
+                cache.close()
+            except Exception:
+                pass
 
 
 def _is_kodi_playing() -> bool:
@@ -459,11 +502,14 @@ class _SpotifyOSDPlayerMonitor(xbmc.Player):
     fire whenever Kodi's internal buffer fills (mid-song), not only at true end-of-track.
     """
 
-    def __init__(self, on_spotify_started=None, on_external_playback=None, on_stopped=None):
+    def __init__(
+        self, on_spotify_started=None, on_external_playback=None, on_stopped=None, on_seek=None,
+    ):
         xbmc.Player.__init__(self)
         self._on_spotify_started = on_spotify_started or (lambda _track_id: None)
         self._on_external_playback = on_external_playback or (lambda: None)
         self._on_stopped = on_stopped or (lambda: None)
+        self._on_seek = on_seek or (lambda: None)
         self._metadata_check = None
 
     def _clear(self, owner=None, check=None) -> None:
@@ -493,6 +539,12 @@ class _SpotifyOSDPlayerMonitor(xbmc.Player):
 
     def onPlayBackEnded(self) -> None:
         self._clear()
+
+    def onPlayBackSeek(self, time, seekOffset) -> None:
+        self._on_seek()
+
+    def onPlayBackSeekChapter(self, chapter) -> None:
+        self._on_seek()
 
     def onPlayBackError(self) -> None:
         self._clear()
@@ -602,6 +654,7 @@ class MainService:
             on_spotify_started=self.__on_spotify_playback_started,
             on_external_playback=self._teardown_for_external_playback,
             on_stopped=self._release_after_stop,
+            on_seek=self._wake_prebuffer_waiters,
         )
 
         # Cancellation token for _deferred_prebuffer threads.  Incremented after
@@ -610,6 +663,10 @@ class MainService:
         # evicting each other's buffers.
         self._prebuffer_token = 0
         self._prebuffer_token_lock = threading.Lock()
+        self._prebuffer_cancel_event = threading.Event()
+        # A seek or a cancel bumps the sequence and wakes the prebuffer window wait.
+        self._prebuffer_wake = threading.Condition()
+        self._prebuffer_wake_seq = 0
 
         bottle_manager.route_all(self.__http_spotty_streamer)
 
@@ -682,6 +739,22 @@ class MainService:
         except Exception as exc:
             log_exception(exc, "watching prebuffer result failed")
 
+    def _cancel_prebuffer_waiters_locked(self) -> None:
+        cancel_event = getattr(self, "_prebuffer_cancel_event", None)
+        if cancel_event is not None:
+            cancel_event.set()
+            self._prebuffer_cancel_event = threading.Event()
+        self._wake_prebuffer_waiters()
+
+    def _wake_prebuffer_waiters(self) -> None:
+        """Make the prebuffer window wait read the playback time again now."""
+        wake = getattr(self, "_prebuffer_wake", None)
+        if wake is None:
+            return
+        with wake:
+            self._prebuffer_wake_seq += 1
+            wake.notify_all()
+
     def __wait_for_prebuffer_window(
         self,
         track_id: str,
@@ -690,16 +763,17 @@ class MainService:
         downloader,
     ) -> bool:
         monitor = xbmc.Monitor()
+        with self._prebuffer_token_lock:
+            if self._prebuffer_token != token:
+                return False
+            cancel_event = getattr(self, "_prebuffer_cancel_event", None)
+        wake = getattr(self, "_prebuffer_wake", None)
+
         while True:
             with self._prebuffer_token_lock:
                 if self._prebuffer_token != token:
                     return False
-
-            playback_time = get_current_playback_time_seconds()
-            if playback_time is None or duration_sec <= 0:
-                remaining = None
-            else:
-                remaining = max(0.0, duration_sec - playback_time)
+            wake_seq = getattr(self, "_prebuffer_wake_seq", 0)
 
             source_released = downloader is None
             if downloader is not None:
@@ -707,6 +781,22 @@ class MainService:
                     source_released = bool(
                         downloader.is_finished or downloader.error or downloader.aborted
                     )
+                    if not source_released:
+                        # Event-driven wait on downloader completion instead of 1 Hz JSON-RPC polling.
+                        downloader.cond.wait(timeout=PREBUFFER_MAX_WAIT_SLICE_SECONDS)
+                        source_released = bool(
+                            downloader.is_finished or downloader.error or downloader.aborted
+                        )
+                if not source_released:
+                    if monitor.abortRequested():
+                        return False
+                    continue
+
+            playback_time = get_current_playback_time_seconds()
+            if playback_time is None or duration_sec <= 0:
+                remaining = None
+            else:
+                remaining = max(0.0, duration_sec - playback_time)
 
             if _prebuffer_start_ready(remaining, source_released):
                 log_msg(
@@ -716,7 +806,25 @@ class MainService:
                 )
                 return True
 
-            if monitor.waitForAbort(PREBUFFER_REMAINING_POLL_SECONDS):
+            sleep_secs = (
+                min(
+                    PREBUFFER_MAX_WAIT_SLICE_SECONDS,
+                    max(PREBUFFER_REMAINING_POLL_SECONDS, remaining - PREBUFFER_START_REMAINING_SECONDS),
+                )
+                if remaining is not None
+                else PREBUFFER_REMAINING_POLL_SECONDS
+            )
+            if wake is not None:
+                with wake:
+                    wake.wait_for(lambda: self._prebuffer_wake_seq != wake_seq, timeout=sleep_secs)
+                if (cancel_event is not None and cancel_event.is_set()) or monitor.abortRequested():
+                    return False
+            elif cancel_event is not None:
+                if cancel_event.wait(sleep_secs):
+                    return False
+                if monitor.abortRequested():
+                    return False
+            elif monitor.waitForAbort(sleep_secs):
                 return False
 
     def __release_audio(self, retain_after_stop=False) -> bool:
@@ -727,6 +835,7 @@ class MainService:
             # Cancel any deferred prebuffer threads and the prebuffer state.
             with self._prebuffer_token_lock:
                 self._prebuffer_token += 1
+                self._cancel_prebuffer_waiters_locked()
             self.__prebuffer_manager.cancel_prebuffer()
             if retain_after_stop:
                 return SpottyCacheManager.retain_after_stop(released_spec)
@@ -781,21 +890,26 @@ class MainService:
 
         _refresh_playback_hooks(track_id, delay_ms=1000)
 
+        transition = getattr(self, "_transition_playlist_items", None)
+        shared_current_item = (
+            transition[1] if transition is not None and transition[0] == track_id else None
+        )
+
         def _fetch_artist_fanart_urls():
             global _artist_fanart_urls, _artist_fanart_index
             try:
                 # The plugin already put artist.fanart on the queued ListItem;
-                # only ask Spotify (track + artist calls) when it is missing, or
-                # for the track's tag when it was played without its ListItem.
+                # only ask Spotify (track + artist calls) when missing, or
+                # for the track's tag when played without a ListItem.
                 bare = _now_playing_is_bare(track_id)
-                largest_url = _queued_artist_fanart(track_id)
+                largest_url = _queued_artist_fanart(track_id, current_item=shared_current_item)
                 if not largest_url or bare:
                     if utils.is_rate_limited():
                         return
                     token = get_cached_auth_token()
                     if not token:
                         return
-                    sp = spotipy.Spotify(auth=token)
+                    sp = _create_spotify_client(token)
                     track = sp.track(track_id)
                     if bare and track:
                         try:
@@ -840,7 +954,7 @@ class MainService:
                         LOGWARNING,
                     )
                     return
-                sp = spotipy.Spotify(auth=token)
+                sp = _create_spotify_client(token)
                 result = sp.current_user_saved_tracks_contains([track_id])
                 liked = "true" if (result and result[0]) else ""
                 # Skipped when playback moved on while the lookup was in flight.
@@ -856,15 +970,18 @@ class MainService:
 
     def __on_spotify_playback_started(self, track_id: str) -> None:
         try:
-            track_duration = _read_confirmed_spotify_track_duration(track_id)
+            current_item, next_item = get_next_playlist_item()
+            self._transition_playlist_items = (track_id, current_item, next_item)
+            track_duration = _read_confirmed_spotify_track_duration(
+                track_id, current_item=current_item
+            )
             self.__on_track_started(track_id, track_duration)
 
-            _current_item, next_item = get_next_playlist_item()
             if not next_item:
                 if SPOTIFY_ADDON.getSetting("spotify_autoplay").lower() == "true":
                     # Consult the play-queue session before firing. The plugin
                     # opens a session at the start of play_playlist and marks
-                    # original_complete when its paging thread finishes; until
+                    # original_complete when the paging thread finishes; until
                     # then a "no next item" signal is a paging gap, not true
                     # exhaustion, and firing autoplay here would destroy the
                     # in-flight queue (the daylist bug).
@@ -886,6 +1003,7 @@ class MainService:
 
             with self._prebuffer_token_lock:
                 self._prebuffer_token += 1
+                self._cancel_prebuffer_waiters_locked()
                 my_token = self._prebuffer_token
 
             def _deferred_prebuffer():
@@ -985,7 +1103,7 @@ class MainService:
                 log_msg("Autoplay: no auth token available.", LOGWARNING)
                 return
 
-            sp = spotipy.Spotify(auth=token)
+            sp = _create_spotify_client(token)
 
             RECOMMEND_LIMIT = 49
             result = sp.recommendations(seed_tracks=[seed_track_id], limit=RECOMMEND_LIMIT)
@@ -1024,7 +1142,7 @@ class MainService:
                     art_url = images[0].get("url") if images else ""
                     duration_sec = math.ceil(duration_ms / 1000) if duration_ms else 1
                     url = build_stream_url(tid, duration_ms)
-                    li = xbmcgui.ListItem(label=name)
+                    li = xbmcgui.ListItem(label=name, offscreen=True)
                     li.setProperty("IsPlayable", "true")
                     play_queue_bind_stream_item(li, tid)
                     li.setInfo(
@@ -1075,9 +1193,10 @@ class MainService:
 
         self.__ensure_proxy()
 
-        self.__renew_token()
-        # Keeps plugin processes' small cache writes from checkpointing the WAL.
+        # Start WAL keepalive before token renewal so early plugin cache writes
+        # do not trigger immediate WAL checkpoints at startup.
         self.__cache_keepalive = _refresh_cache_keepalive(None)
+        self.__renew_token()
 
         loop_counter = 0
         loop_wait_in_secs = 6
@@ -1096,8 +1215,8 @@ class MainService:
             self.__drop_expired_token()
             if self.__auth_token_expires_at == "" and utils.cached_auth_token_is_unexpired():
                 # A token appeared from elsewhere (e.g. the plugin finished a
-                # zeroconf pairing) or survived a failed renewal: adopt it.
-                # Back-off state is left alone: only a successful renewal resets it.
+                # zeroconf pairing) or survived a failed renewal: adopt the token.
+                # Back-off state is left alone: only a successful renewal resets backoff.
                 self.__auth_token_expires_at = utils.peek_cached_auth_token_expires_at()
             if time.time() < self.__next_renew_attempt_at:
                 pass  # Backing off after a failed renewal.
@@ -1118,6 +1237,8 @@ class MainService:
             if (loop_counter % CACHE_KEEPALIVE_CHECK_EVERY_LOOPS) == 0:
                 # reopen after "Clear cache" deleted the database file
                 self.__cache_keepalive = _refresh_cache_keepalive(self.__cache_keepalive)
+            if (loop_counter % CACHE_CLEANUP_CHECK_EVERY_LOOPS) == 0:
+                _start_daemon_thread(_cleanup_plugin_cache_if_due, task_name="cache cleanup")
             if (loop_counter % CACHE_VACUUM_CHECK_EVERY_LOOPS) == 0:
                 _start_daemon_thread(_vacuum_plugin_cache_if_due, task_name="cache vacuum")
 
@@ -1133,6 +1254,7 @@ class MainService:
 
         with self._prebuffer_token_lock:
             self._prebuffer_token += 1
+            self._cancel_prebuffer_waiters_locked()
         self.__prebuffer_manager.cancel_prebuffer()
         self.__http_spotty_streamer.stop()
         SpottyCacheManager.cleanup_all(shutdown=True)
@@ -1141,6 +1263,9 @@ class MainService:
             keepalive.close()
         self.__spotty_helper.kill_all_spotties()
         bottle_manager.stop_thread()
+        closer = getattr(utils, "close_shared_requests_session", None)
+        if callable(closer):
+            closer()
         log_msg("Main service stopped.")
 
     @staticmethod

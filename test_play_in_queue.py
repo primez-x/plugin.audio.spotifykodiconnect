@@ -33,6 +33,8 @@ class FakeKodi:
         self.focused = focused
         self.starts = starts
         self.calls = []
+        self.guard_depth = 0
+        self.unguarded_edits = []
 
     def rows(self, directory):
         params = {k: v[0] for k, v in parse_qs(urlsplit(directory).query).items()}
@@ -43,6 +45,8 @@ class FakeKodi:
         request = json.loads(request)
         method, params = request["method"], request["params"]
         self.calls.append((method, params))
+        if not self.guard_depth:
+            self.unguarded_edits.append(method)
         rows = self.rows(params["item"]["directory"])
         if not rows:
             # Kodi rejects a directory item that holds no files.
@@ -137,7 +141,11 @@ class PlayInQueueTests(unittest.TestCase):
         @contextmanager
         def session_guard(owner=None):
             current = kodi.properties.get("Spotify.PlayQueue.SessionId")
-            yield Window(10000) if owner is None or current == owner else None
+            kodi.guard_depth += 1
+            try:
+                yield Window(10000) if owner is None or current == owner else None
+            finally:
+                kodi.guard_depth -= 1
 
         play_queue.start_session = start_session
         play_queue.session_guard = session_guard
@@ -186,6 +194,14 @@ class PlayInQueueTests(unittest.TestCase):
         self.assertEqual({"windowed": False, "startpos": 0}, kodi.calls[2][1])
         self.assertEqual(listing, [item.getPath() for item in kodi.queue])
         self.assertEqual(LIST, kodi.properties["Spotify.PlayQueue.Listing"])
+
+    def test_list_load_holds_the_session_guard_across_both_queue_edits(self):
+        # A second click must not edit the queue between Playlist.Insert and Playlist.Add.
+        kodi = FakeKodi(listing=[song(t) for t in "abcde"])
+        self.click(kodi, 2, "c")
+        self.assertIn("Playlist.Insert", [call[0] for call in kodi.calls])
+        self.assertIn("Playlist.Add", [call[0] for call in kodi.calls])
+        self.assertEqual([], kodi.unguarded_edits)
 
     def test_first_song_loads_only_the_songs_after_the_click(self):
         listing = [song(t) for t in "ab"]

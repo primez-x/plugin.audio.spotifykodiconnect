@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='utf-8'?>
-<addon id="plugin.audio.spotifykodiconnect" version="1.5.0" name="SpotifyKodiConnect" provider-name="primez-x">
+<addon id="plugin.audio.spotifykodiconnect" version="1.5.1" name="SpotifyKodiConnect" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0" />
         <import addon="xbmc.addon" version="18.9.701" />
@@ -14,12 +14,18 @@
     </extension>
     <extension library="service.py" point="xbmc.service" />
     <extension point="xbmc.addon.metadata">
+        <reuselanguageinvoker>true</reuselanguageinvoker>
         <platform>all</platform>
         <summary lang="en_GB">Spotify for Kodi with consistent art, metadata, and background loading (Kodi Connect style)</summary>
         <description lang="en_GB">Unofficial Spotify music plugin for Kodi. Improves on the original Spotify addon with consistent album/artist art in all views (including playlists), correct metadata tags, and background loading so navigation and playback feel smooth. Requires Spotify Premium.</description>
         <disclaimer lang="en_GB">This product uses the SPOTIFY WEB API but is not endorsed, certified or otherwise approved in any way by Spotify. Spotify is the registered trademark of Spotify AB.</disclaimer>
         <source>https://github.com/primez-x/plugin.audio.spotifykodiconnect</source>
-        <news>v1.5.0
+        <news>v1.5.1
+- Speed up browsing, search, and playback startup by reusing the Python invoker, pooling Spotify API connections, batching Kodi directory items, and keeping persistent cache connections without HOME window property leaks.
+- Store buffered PCM audio in /dev/shm tmpfs when enough RAM is free (falling back to addon storage) with concurrent offset I/O, and reuse active file-backed downloads on short forward seeks to avoid extra Spotify audio-key requests.
+- Serve cached playlists and Liked Songs immediately with background revalidation. Song-click queue fills use a cached list only when the list is complete and current. Playlist inspection reads two rows, and playback timers wake on events and seeks.
+
+v1.5.0
 - "All tracks for artist" now opens one song list of the artist's albums, singles and compilations, newest first, with no album folders to open. A song on both a single and an album shows once. Songs where the artist only guests stay under "Appears on".
 
 v1.4.5

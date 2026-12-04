@@ -596,6 +596,41 @@ class StreamSeamTests(unittest.TestCase):
         self.assertTrue(original.aborted)
         self.assertEqual(2, len(spotty.calls))
 
+    def test_tmpfs_pcm_store_needs_free_ram_and_stays_under_64_mib(self):
+        mib = 1024 * 1024
+        shm = tempfile.TemporaryDirectory(prefix="spotify-shm-test-")
+        self.addCleanup(shm.cleanup)
+        meminfo = os.path.join(self.profile.name, "meminfo")
+        manager = self.cache.SpottyCacheManager
+        disk = os.path.join(self.profile.name, "spotty-cache")
+
+        def open_store(capacity, available_kib):
+            if available_kib is None:
+                if os.path.exists(meminfo):
+                    os.unlink(meminfo)
+            else:
+                with open(meminfo, "w", encoding="ascii") as handle:
+                    handle.write(f"MemTotal: 4000000 kB\nMemAvailable: {available_kib} kB\n")
+            store = manager._open_store(capacity)
+            self.addCleanup(store.close)
+            return store._directory
+
+        with patch.object(self.cache, "_is_verified_tmpfs", lambda path: True), \
+                patch.object(self.cache, "_TMPFS_PCM_DIR", shm.name), \
+                patch.object(self.cache, "_MEMINFO_PATH", meminfo):
+            self.assertEqual(64 * mib, manager._MAX_TMPFS_FILE_BYTES)
+            # 10 MiB of PCM plus the 384 MiB RAM floor fits in 2 GiB.
+            self.assertEqual(shm.name, open_store(10 * mib, 2 * 1024 * 1024))
+            # 300 MiB of free RAM is under the floor: the store goes to disk.
+            self.assertEqual(disk, open_store(10 * mib, 300 * 1024))
+            # The floor applies on top of the store size.
+            self.assertEqual(disk, open_store(10 * mib, (384 + 5) * 1024))
+            # Unknown free RAM goes to disk.
+            self.assertEqual(disk, open_store(10 * mib, None))
+            # 10 MiB is in use on tmpfs; 60 MiB more passes the 64 MiB tmpfs total.
+            self.assertEqual(disk, open_store(60 * mib, 8 * 1024 * 1024))
+            self.assertEqual(shm.name, open_store(50 * mib, 8 * 1024 * 1024))
+
     def test_pcm_file_quota_retired_open_store_counts_until_close(self):
         spotty = RampSpotty()
         server = self._server(spotty)
@@ -608,19 +643,19 @@ class StreamSeamTests(unittest.TestCase):
         self.assertTrue(downloader.is_finished)
         entered, release, closing = threading.Event(), threading.Event(), threading.Event()
         store = downloader._file_store
-        original = store._file.read
+        original = store._pread
         original_close = store.close
 
         def close():
             closing.set()
             return original_close()
 
-        def read(size):
+        def read(offset, size):
             entered.set()
             release.wait(2)
-            return original(size)
+            return original(offset, size)
 
-        with patch.object(store._file, "read", side_effect=read), patch.object(store, "close", side_effect=close):
+        with patch.object(store, "_pread", side_effect=read), patch.object(store, "close", side_effect=close):
             reader = threading.Thread(target=lambda: downloader.read_range(0, 64))
             reader.start()
             self.assertTrue(entered.wait(1))
@@ -655,18 +690,18 @@ class StreamSeamTests(unittest.TestCase):
                 downloader = self._downloader()
                 self.assertIsNotNone(getattr(downloader, "_file_store", None), "PCM stayed in rolling RAM")
                 process = spotty.process
-                original_write = downloader._file_store._file.write
+                original_write = downloader._file_store._pwrite
                 writes = []
 
-                def fail_write(data):
+                def fail_write(offset, data):
                     writes.append(len(data))
                     if failure == "zero-write":
                         return 0
                     if failure == "partial-error" and len(writes) == 1:
-                        return original_write(data[:1024])
+                        return original_write(offset, data[:1024])
                     raise OSError(28, "full")
 
-                with patch.object(downloader._file_store._file, "write", side_effect=fail_write):
+                with patch.object(downloader._file_store, "_pwrite", side_effect=fail_write):
                     spotty.release(bulk=True)
                     downloader.thread.join(2)
                 self.assertTrue(downloader.error)
@@ -683,8 +718,8 @@ class StreamSeamTests(unittest.TestCase):
             connection.request("GET", f"/track/{TRACK}/30.wav", headers={"Range": "bytes=0-47"})
             connection.getresponse().read()
             downloader = self._downloader()
-            original_write = downloader._file_store._file.write
-            with patch.object(downloader._file_store._file, "write", side_effect=lambda data: original_write(data[:32767])):
+            original_write = downloader._file_store._pwrite
+            with patch.object(downloader._file_store, "_pwrite", side_effect=lambda offset, data: original_write(offset, data[:32767])):
                 spotty.release(bulk=True)
                 connection.request("GET", f"/track/{TRACK}/30.wav", headers={"Range": "bytes=48-"})
                 with connection.getresponse() as response:
@@ -702,11 +737,11 @@ class StreamSeamTests(unittest.TestCase):
                 cached = self._downloader()
                 cached.thread.join(2)
                 if failure == "short-read":
-                    effect = lambda size: b""
+                    effect = lambda offset, size: b""
                 else:
-                    def effect(size):
+                    def effect(offset, size):
                         raise OSError(5, "read failed")
-                with patch.object(cached._file_store._file, "read", side_effect=effect):
+                with patch.object(cached._file_store, "_pread", side_effect=effect):
                     self.assertEqual(b"", self._read(body))
                 self.assertTrue(cached.error)
                 self.assertEqual(1, len(fake.calls))
@@ -834,15 +869,15 @@ class StreamSeamTests(unittest.TestCase):
         low = server._HTTPSpottyAudioStreamer__spotty_streamer
         body = low.send_part_audio_stream(64, 0)
         entered, release = threading.Event(), threading.Event()
-        original = downloader._file_store._file.read
+        original = downloader._file_store._pread
         result = []
 
-        def read(size):
+        def read(offset, size):
             entered.set()
             release.wait(2)
-            return original(size)
+            return original(offset, size)
 
-        with patch.object(downloader._file_store._file, "read", side_effect=read):
+        with patch.object(downloader._file_store, "_pread", side_effect=read):
             worker = threading.Thread(target=lambda: result.append(b"".join(body)))
             worker.start()
             self.assertTrue(entered.wait(1))
@@ -1827,6 +1862,7 @@ class StreamSeamTests(unittest.TestCase):
         self._assert_served(served, 0)
 
     def test_backpressure_pause_resume_and_exit_while_paused_is_sample_exact(self):
+        self.cache.SpottyCacheManager._MAX_FILE_BYTES = 0
         self.cache._BP_HIGH_BYTES = 2_400_000
         self.cache._BP_LOW_BYTES = 2_200_000
         # Spotty exits just after the writer pauses; the retry happens on resume.
@@ -1880,12 +1916,11 @@ class StreamSeamTests(unittest.TestCase):
         spotty = RampSpotty()
         manager = self.prebuffer.PrebufferManager(spotty)
         downloader = manager.start_prebuffer(TRACK, DURATION)
-        deadline = time.monotonic() + 2.0
-        while not downloader._bp_paused and time.monotonic() < deadline:
-            time.sleep(0.005)
-        self.assertTrue(downloader._bp_paused)
+        downloader.thread.join(2.0)
+        self.assertTrue(downloader.is_finished)
+        self.assertFalse(downloader._bp_paused)
         with downloader.cond:
-            # The prebuffer has been parked for a whole previous track.
+            # The prebuffer sat completed for a whole previous track.
             downloader.last_progress_monotonic -= 120.0
 
         server = self._server(spotty, prebuffer_manager=manager)

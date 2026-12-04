@@ -104,17 +104,17 @@ class Spotty:
 
             capture_stderr = bool(extra_args and "--single-track" in extra_args)
 
-            # Use a larger buffer size for the pipe to improve reading performance (1MB vs default ~4KB)
+            # Use a 64 KiB pipe buffer matching SpottyCache stdout reads.
             return subprocess.Popen(
                 args,
                 startupinfo=startupinfo,
                 stdout=subprocess.PIPE,
                 # Only the single-track downloader continuously drains stderr.
-                # Long-lived zeroconf authentication does not, so piping its
-                # verbose output could fill the OS pipe and deadlock auth.
+                # Long-lived zeroconf authentication does not, so piping stderr
+                # could fill the OS pipe and deadlock auth.
                 stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
                 env=self.__spotty_rust_env,
-                bufsize=1048576,  # 1MB buffer for stdout
+                bufsize=65536,  # 64 KiB buffer for stdout
             )
         except Exception as ex:
             raise Exception(f"Run spotty error: {ex}")

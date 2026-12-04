@@ -63,10 +63,14 @@ class PluginTimingHookTests(unittest.TestCase):
         test = self
 
         class Addon(fp.FakeAddon):
-            def getSetting(self, key):
-                return test.settings.get(key, "")
+            # A Kodi handle in a reused plugin interpreter keeps the settings from creation.
+            def __init__(self):
+                self.snapshot = dict(test.settings)
 
-        self._patch(self.pc.PluginContent, "_PluginContent__addon", Addon())
+            def getSetting(self, key):
+                return self.snapshot.get(key, "")
+
+        self._patch(self.pc.utils.xbmcaddon, "Addon", lambda id=None: Addon())
         self._patch(self.pc.simplecache, "SimpleCache", lambda *args, **kwargs: object())
         self.logged = []
         self._patch(self.pc, "log_msg", lambda msg, level=0, *args: self.logged.append((msg, level)))
@@ -114,6 +118,16 @@ class PluginTimingHookTests(unittest.TestCase):
         self.assertIn(", 2 items (", msg)
         self.assertIn("listing ", msg)
         self.assertEqual(1, len(self.added))
+
+    def test_reused_interpreter_reads_settings_changed_between_runs(self):
+        self.run_listing()
+        self.settings["listing_timing_log"] = "true"
+
+        self.run_listing()
+
+        lines = [msg for msg, _ in self.logged if msg.startswith("Listing ")]
+        self.assertEqual(1, len(lines), "the second run reads the changed setting")
+        self.assertEqual("true", self.pc.utils.get_addon().getSetting("listing_timing_log"))
 
 
 if __name__ == "__main__":

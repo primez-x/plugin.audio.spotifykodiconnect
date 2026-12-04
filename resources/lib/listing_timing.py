@@ -75,8 +75,8 @@ def label(params: Dict[str, Any]) -> str:
     return " ".join(parts)
 
 
-def count_directory_items(xbmcplugin_module, timer: ListingTimer) -> None:
-    """Count the items this process adds (only installed while timing is on)."""
+def count_directory_items(xbmcplugin_module, timer: ListingTimer):
+    """Count the items this invocation adds; return a restore callback."""
     add_items = xbmcplugin_module.addDirectoryItems
     add_item = xbmcplugin_module.addDirectoryItem
 
@@ -91,3 +91,11 @@ def count_directory_items(xbmcplugin_module, timer: ListingTimer) -> None:
 
     xbmcplugin_module.addDirectoryItems = counted_add_items
     xbmcplugin_module.addDirectoryItem = counted_add_item
+
+    def restore() -> None:
+        if xbmcplugin_module.addDirectoryItems is counted_add_items:
+            xbmcplugin_module.addDirectoryItems = add_items
+        if xbmcplugin_module.addDirectoryItem is counted_add_item:
+            xbmcplugin_module.addDirectoryItem = add_item
+
+    return restore

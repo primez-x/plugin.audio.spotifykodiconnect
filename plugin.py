@@ -20,5 +20,8 @@ else:
     from resources.lib.plugin_content import PluginContent, join_background_threads  # noqa: E402
 
     if __name__ == "__main__":
-        PluginContent(started_at=STARTED_AT)
-        join_background_threads()
+        content = PluginContent(started_at=STARTED_AT)
+        try:
+            join_background_threads()
+        finally:
+            content.close()

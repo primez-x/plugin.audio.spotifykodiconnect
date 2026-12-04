@@ -13,7 +13,6 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import listing_timing
 import simplecache
-import spotty
 import utils
 import xbmc
 import xbmcaddon
@@ -22,9 +21,29 @@ import xbmcplugin
 import xbmcvfs
 from like_actions import send_liked_to_service
 from playlist_next import parse_track_url
-from spotty_auth import SpottyAuth
-from spotty_helper import SpottyHelper
 from string_ids import *
+
+# Lazy-loaded on authentication paths only so normal listings skip spotty imports.
+spotty = None
+SpottyAuth = None
+SpottyHelper = None
+
+
+def _get_spotty_modules():
+    global spotty, SpottyAuth, SpottyHelper
+    if spotty is None:
+        import spotty as _spotty
+
+        spotty = _spotty
+    if SpottyAuth is None:
+        from spotty_auth import SpottyAuth as _SpottyAuth
+
+        SpottyAuth = _SpottyAuth
+    if SpottyHelper is None:
+        from spotty_helper import SpottyHelper as _SpottyHelper
+
+        SpottyHelper = _SpottyHelper
+    return spotty, SpottyAuth, SpottyHelper
 from play_in_queue import (
     ACTION as PLAY_IN_QUEUE_ACTION,
     FIRST_PARAM,
@@ -73,7 +92,12 @@ class _LazySpotify:
 
     def _get_client(self):
         if self._client is None:
-            self._client = _import_spotipy().Spotify(auth=self._auth)
+            spotipy_mod = _import_spotipy()
+            factory = getattr(utils, "create_spotify_client", None)
+            if callable(factory):
+                self._client = factory(spotipy_mod, self._auth)
+            else:
+                self._client = spotipy_mod.Spotify(auth=self._auth)
         return self._client
 
     def __getattr__(self, name):
@@ -95,20 +119,26 @@ CLEAR_CACHE_ICON = "icon_clear_cache.png"
 ARTIST_FANART_CACHE_MAX_ITEMS = 500
 _ARTIST_FANART_MEMO_LOCK = threading.Lock()
 _PAGE_FETCH_EXECUTOR = ThreadPoolExecutor
-# Background work started by this plugin invocation; plugin.py waits for it
-# with join_background_threads() before the script returns.
+# Background work started by plugin invocations; plugin.py waits for running
+# threads with join_background_threads() before returning.
+_BACKGROUND_THREADS_LOCK = threading.Lock()
 _BACKGROUND_THREADS: List[threading.Thread] = []
 BACKGROUND_ABORT_GRACE_SECS = 3.0
 
 
 def _start_background_thread(target: Callable[[], None]) -> None:
     thread = threading.Thread(target=target, daemon=True)
-    _BACKGROUND_THREADS.append(thread)
+    with _BACKGROUND_THREADS_LOCK:
+        # Prune finished threads from earlier reused-invoker runs so the list stays bounded.
+        _BACKGROUND_THREADS[:] = [
+            t for t in _BACKGROUND_THREADS if callable(getattr(t, "is_alive", None)) and t.is_alive()
+        ]
+        _BACKGROUND_THREADS.append(thread)
     thread.start()
 
 
 def join_background_threads() -> None:
-    """Wait for this invocation's background work before the script returns.
+    """Wait for active background work before the script returns.
 
     Kodi tears down the Python interpreter once the script returns; threads
     still running then race that teardown, which can crash Kodi. The work
@@ -117,14 +147,26 @@ def join_background_threads() -> None:
     """
     monitor = xbmc.Monitor()
     abort_deadline = None
-    for thread in _BACKGROUND_THREADS:
+    with _BACKGROUND_THREADS_LOCK:
+        threads = list(_BACKGROUND_THREADS)
+    for thread in threads:
         while thread.is_alive():
             if abort_deadline is None and monitor.abortRequested():
                 abort_deadline = time.monotonic() + BACKGROUND_ABORT_GRACE_SECS
             if abort_deadline is not None and time.monotonic() >= abort_deadline:
                 return
             thread.join(0.2)
+
+
 DYNAMIC_PAGE_LIMIT = 50
+PLAYLIST_ITEMS_PAGE_LIMIT = 100
+PLAYLIST_ITEMS_FIELDS = (
+    "items(track(id,uri,name,duration_ms,popularity,track_number,disc_number,"
+    "linked_from(id,uri),artists(id,name),"
+    "album(name,release_date,album_type,images(url),genres,label,copyrights(text))))"
+)
+PLAYLIST_CURATED_CACHE_EXPIRATION = datetime.timedelta(seconds=300)
+SWR_BUSY_PREFIX = "Spotify.SWR."
 DYNAMIC_PAGING_COMPLETE_KEY = "_dynamic_paging_complete"
 DYNAMIC_PAGING_LOADED_KEY = "_dynamic_paging_loaded"
 DYNAMIC_PAGING_BUSY_PREFIX = "Spotify.DynamicPaging."
@@ -356,13 +398,12 @@ def _normalized_lookup_label(value: str) -> str:
 
 
 class PluginContent:
-    __addon: xbmcaddon.Addon = xbmcaddon.Addon(id=ADDON_ID)
     __win: xbmcgui.Window = xbmcgui.Window(utils.ADDON_WINDOW_ID)
     __addon_icon_path = os.path.join(
-        xbmcvfs.translatePath(__addon.getAddonInfo("path")), "resources"
+        xbmcvfs.translatePath(xbmcaddon.Addon(id=ADDON_ID).getAddonInfo("path")), "resources"
     )
     __action = ""
-    __spotty: spotty.Spotty = None
+    __spotty: Any = None
     __spotipy: Any = None
     __userid = ""
     __username = ""
@@ -378,17 +419,28 @@ class PluginContent:
     __token = ""
     __limit = 50
     __params = {}
-    __base_url = sys.argv[0]
-    __addon_handle = int(sys.argv[1])
+    __base_url = ""
+    __addon_handle = -1
     __cached_checksum = ""
     __last_playlist_position = 0
 
     def __init__(self, started_at: Optional[float] = None):
+        # Per-invocation argv state (required for reuselanguageinvoker=true).
+        # A fresh add-on handle per run reads the current settings.
+        self.__addon = utils.refresh_addon()
+        self.__base_url = sys.argv[0] if len(sys.argv) > 0 else ""
+        self.__addon_handle = int(sys.argv[1]) if len(sys.argv) > 1 else -1
+        self.__action = ""
+        self.__params = {}
+        self.__cached_checksum = ""
+        self.cache = None
+
         timer = listing_timing.ListingTimer(started_at)
         timer.mark("import")
         timing_enabled = self.__timing_log_enabled()
+        restore_timing = None
         if timing_enabled:
-            listing_timing.count_directory_items(xbmcplugin, timer)
+            restore_timing = listing_timing.count_directory_items(xbmcplugin, timer)
         try:
             # logging.basicConfig(level=logging.DEBUG)
 
@@ -398,7 +450,7 @@ class PluginContent:
             # Defer creation so normal browse/play actions skip the expensive
             # SpottyHelper self-test (runs spotty subprocess on every invocation
             # on ARM Linux, with no timeout — can hang on slow devices).
-            self.__spotty: Optional[spotty.Spotty] = None
+            self.__spotty: Any = None
 
             self.parse_params()
 
@@ -427,8 +479,17 @@ class PluginContent:
         except Exception as exc:
             self.__handle_listing_error(exc)
         finally:
+            if restore_timing is not None:
+                restore_timing()
             if timing_enabled:
                 log_msg(timer.line(listing_timing.label(self.__params)), LOGINFO)
+
+    def close(self) -> None:
+        cache = getattr(self, "cache", None)
+        if cache is not None:
+            close_fn = getattr(cache, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def __handle_listing_error(self, exc: Exception) -> None:
         status = getattr(exc, "http_status", None)
@@ -514,7 +575,8 @@ class PluginContent:
     def __has_stored_credentials() -> bool:
         try:
             # Path helpers only; no SpottyHelper binary self-test needed.
-            return SpottyAuth(spotty.Spotty()).has_stored_credentials()
+            spotty_mod, spotty_auth_cls, _ = _get_spotty_modules()
+            return spotty_auth_cls(spotty_mod.Spotty()).has_stored_credentials()
         except Exception as exc:
             log_exception(exc, "stored credentials check")
             # Unknown: assume they exist so we never trigger a destructive re-pair.
@@ -617,9 +679,10 @@ class PluginContent:
         dialog_title = self.__addon.getAddonInfo("name")
 
         # Lazy-init Spotty only when authentication is actually needed.
+        spotty_mod, spotty_auth_cls, spotty_helper_cls = _get_spotty_modules()
         if self.__spotty is None:
-            self.__spotty = spotty.get_spotty(SpottyHelper())
-        spotty_auth = SpottyAuth(self.__spotty)
+            self.__spotty = spotty_mod.get_spotty(spotty_helper_cls())
+        spotty_auth = spotty_auth_cls(self.__spotty)
 
         # Tell the service not to restore credentials.json from the .bak we
         # are about to create while the user is pairing.
@@ -680,13 +743,13 @@ class PluginContent:
 
         return msg
 
-    def get_zeroconf_program_failed_msg(self, spotty_auth: SpottyAuth) -> str:
+    def get_zeroconf_program_failed_msg(self, spotty_auth: Any) -> str:
         return (
             f"{spotty_auth.get_zeroconf_program_failed_msg()}\n\n"
             f"{self.__addon.getLocalizedString(TERMINATING_SPOTIFY_PLUGIN_STR_ID)}"
         )
 
-    def get_zeroconf_authentication_failed_msg(self, spotty_auth: SpottyAuth) -> str:
+    def get_zeroconf_authentication_failed_msg(self, spotty_auth: Any) -> str:
         return (
             f"{spotty_auth.get_zeroconf_authentication_failed_msg()}\n\n"
             f"{self.__addon.getLocalizedString(TERMINATING_SPOTIFY_PLUGIN_STR_ID)}"
@@ -1074,11 +1137,13 @@ class PluginContent:
         *parts: Any,
         bucket_seconds: int = PLAYLIST_COLLECTION_CACHE_BUCKET_SECONDS,
     ) -> str:
-        bucket = int(time.time() // bucket_seconds)
+        # Rely on SimpleCache's per-entry expiration TTL instead of a wall-clock
+        # bucket cliff, and include cache_checksum so manual refresh invalidates.
         suffix = "-".join(str(part) for part in parts if part is not None and part != "")
         if suffix:
             suffix = f"-{suffix}"
-        return f"v{CACHE_SCHEMA_VERSION}-{namespace}{suffix}-{bucket}"
+        generic_checksum = self.__addon.getSetting("cache_checksum")
+        return f"v{CACHE_SCHEMA_VERSION}-{namespace}{suffix}-{generic_checksum}"
 
     def __playlist_collection_checksum(self, *parts: Any) -> str:
         return self.__paged_collection_checksum("playlistcollection", *parts)
@@ -1201,14 +1266,15 @@ class PluginContent:
         total: int,
         fetch_page: Callable[[int], Any],
         monitor: xbmc.Monitor,
+        step: int = DYNAMIC_PAGE_LIMIT,
     ):
-        """Yield (offset, fetch_page(offset)) for start, start + page, ... < total.
+        """Yield (offset, fetch_page(offset)) for start, start + step, ... < total.
 
         Up to PAGED_FETCH_WORKERS pages are requested at once; results come
-        back in offset order, and a failed page raises when its turn comes.
+        back in offset order, and a failed page raises when that turn comes.
         Stops early on Kodi abort or when the consumer stops iterating.
         """
-        offsets = iter(range(int(start), int(total), DYNAMIC_PAGE_LIMIT))
+        offsets = iter(range(int(start), int(total), int(step)))
         pool = _PAGE_FETCH_EXECUTOR(max_workers=PAGED_FETCH_WORKERS)
         pending = deque()
         try:
@@ -1286,6 +1352,17 @@ class PluginContent:
             xbmc.LOGWARNING,
         )
 
+    @staticmethod
+    def __map_chunks(fn: Callable[[Any], Any], chunks: List[Any]) -> List[Any]:
+        if len(chunks) <= 1:
+            return [fn(chunk) for chunk in chunks]
+        pool = _PAGE_FETCH_EXECUTOR(max_workers=PAGED_FETCH_WORKERS)
+        try:
+            futures = [pool.submit(fn, chunk) for chunk in chunks]
+            return [future.result() for future in futures]
+        finally:
+            pool.shutdown(wait=True)
+
     def __get_relation_states_for_page(
         self,
         namespace: str,
@@ -1307,12 +1384,16 @@ class PluginContent:
                 result[item_id] = None
 
         fetched: Dict[str, bool] = {}
-        for chunk in get_chunks(missing, 50):
+        chunks = get_chunks(missing, 50)
+
+        def _lookup_chunk(chunk):
             try:
-                states = lookup(chunk) or []
+                return chunk, lookup(chunk) or []
             except Exception as exc:
                 self.__warn_lookup_failure(namespace, exc)
-                states = []
+                return chunk, []
+
+        for chunk, states in self.__map_chunks(_lookup_chunk, chunks):
             for item_id, is_related in zip(chunk, states):
                 related = bool(is_related)
                 result[item_id] = related
@@ -1451,13 +1532,17 @@ class PluginContent:
             self.__invalidate_library_checksum()
         xbmcplugin.endOfDirectory(handle=self.__addon_handle)
 
+    def __is_stream_rows(self) -> bool:
+        return self.__params.get(STREAM_ROWS_PARAM, [""])[0] == STREAM_ROWS_VALUE
+
     def __add_track_listitems(
         self,
         tracks,
         append_artist_to_label: bool = False,
         playlist_details: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self.__apply_relation_overrides(tracks, self.TRACK_RELATION_FIELDS)
+        if not self.__is_stream_rows():
+            self.__apply_relation_overrides(tracks, self.TRACK_RELATION_FIELDS)
         list_items = self.__get_track_list(
             tracks, append_artist_to_label, playlist_details=playlist_details
         )
@@ -1483,7 +1568,30 @@ class PluginContent:
         playlist_details: Optional[Dict[str, Any]] = None,
     ) -> List[Tuple[str, xbmcgui.ListItem, bool]]:
         # The queue loads stream rows. Song lists show click rows that play inside that queue.
-        stream_rows = self.__params.get(STREAM_ROWS_PARAM, [""])[0] == STREAM_ROWS_VALUE
+        stream_rows = self.__is_stream_rows()
+        if stream_rows:
+            # Filter valid track dicts in pure Python first, then slice [first:last]
+            # before constructing xbmcgui.ListItem objects.
+            valid_tracks = []
+            for track in tracks:
+                if not isinstance(track, dict):
+                    continue
+                inner = track.get("track")
+                if isinstance(inner, dict):
+                    track = inner
+                if not isinstance(track, dict) or not track.get("id"):
+                    continue
+                valid_tracks.append(track)
+            first = int(self.__params[FIRST_PARAM][0])
+            last = self.__params.get(LAST_PARAM)
+            sliced = valid_tracks[first : int(last[0]) if last else None]
+            result = []
+            for track in sliced:
+                item = self.__get_track_item(track, append_artist_to_label, None)
+                if item is not None:
+                    result.append(item + (False,))
+            return result
+
         listing = urllib.parse.urlencode(
             [(k, v[0] if isinstance(v, (list, tuple)) else v) for k, v in self.__params.items()]
         )
@@ -1491,22 +1599,15 @@ class PluginContent:
         for track in tracks:
             if not isinstance(track, dict) or not track.get("id"):
                 continue
-            context_items = None
-            if not stream_rows:
-                context_items = self.__get_playlist_track_context_menu_items(
-                    track,
-                    track.get("saved"),
-                    playlist_details,
-                    track.get("artist_followed"),
-                )
+            context_items = self.__get_playlist_track_context_menu_items(
+                track,
+                track.get("saved"),
+                playlist_details,
+                track.get("artist_followed"),
+            )
             item = self.__get_track_item(track, append_artist_to_label, context_items)
             if item is not None:
                 result.append(item)
-        if stream_rows:
-            # Click-row positions index the full list, so slice after the rows exist.
-            last = self.__params.get(LAST_PARAM)
-            result = result[int(self.__params[FIRST_PARAM][0]) : int(last[0]) if last else None]
-            return [item + (False,) for item in result]
         size = len(result)
         return [
             self.__get_song_click_row(item, position, size, listing) + (False,)
@@ -1718,7 +1819,7 @@ class PluginContent:
         ]
 
         for item in items:
-            li = xbmcgui.ListItem(item[0], path=item[1])
+            li = xbmcgui.ListItem(item[0], path=item[1], offscreen=True)
             li.setProperty("IsPlayable", "false")
             li.setArt({"icon": os.path.join(self.__addon_icon_path, item[2])})
             li.addContextMenuItems([], True)
@@ -1780,7 +1881,7 @@ class PluginContent:
         ]
 
         for item in items:
-            li = xbmcgui.ListItem(item[0], path=item[1])
+            li = xbmcgui.ListItem(item[0], path=item[1], offscreen=True)
             li.setProperty("do_not_analyze", "true")
             li.setProperty("IsPlayable", "false")
             li.setArt({"icon": os.path.join(self.__addon_icon_path, item[2])})
@@ -1932,7 +2033,7 @@ class PluginContent:
         # Add categories.
         items += self.__get_explore_categories()
         for item in items:
-            li = xbmcgui.ListItem(item[0], path=item[1])
+            li = xbmcgui.ListItem(item[0], path=item[1], offscreen=True)
             li.setProperty("do_not_analyze", "true")
             li.setProperty("IsPlayable", "false")
             li.setArt(
@@ -2123,13 +2224,24 @@ class PluginContent:
     def __get_playlist_items_page(
         self, playlist_id: str, offset: int = 0, limit: int = 50
     ) -> List[Dict[str, Any]]:
-        result = self.__spotipy.playlist_items(
-            playlist_id,
-            market=self.__user_country,
-            fields="",
-            limit=limit,
-            offset=offset,
-        )
+        try:
+            result = self.__spotipy.playlist_items(
+                playlist_id,
+                market=self.__user_country,
+                fields=PLAYLIST_ITEMS_FIELDS,
+                limit=limit,
+                offset=offset,
+                additional_types=("track",),
+            )
+        except TypeError:
+            # Compatibility with lightweight test doubles without additional_types.
+            result = self.__spotipy.playlist_items(
+                playlist_id,
+                market=self.__user_country,
+                fields=PLAYLIST_ITEMS_FIELDS,
+                limit=limit,
+                offset=offset,
+            )
         return result.get("items") or []
 
     def __prepare_playlist_items_page(
@@ -2174,13 +2286,13 @@ class PluginContent:
 
             def _fetch(page_offset: int):
                 raw = self.__get_playlist_items_page(
-                    playlist["id"], offset=page_offset, limit=DYNAMIC_PAGE_LIMIT
+                    playlist["id"], offset=page_offset, limit=PLAYLIST_ITEMS_PAGE_LIMIT
                 )
                 return raw, (self.__prepare_playlist_items_page(playlist, raw) if raw else [])
 
             try:
                 for _page_offset, (raw_items, prepared) in self.__iter_pages_in_order(
-                    loaded, total, _fetch, monitor
+                    loaded, total, _fetch, monitor, step=PLAYLIST_ITEMS_PAGE_LIMIT
                 ):
                     if not raw_items:
                         break
@@ -2327,19 +2439,17 @@ class PluginContent:
 
         self.__start_dynamic_page_continuation(cache_str, target_url, _continue_album_collection)
 
+    def __playlist_details_checksum(self, playlist: Dict[str, Any]) -> str:
+        content_version = playlist.get("snapshot_id") or (playlist.get("tracks") or {}).get("total")
+        playlist_checksum = f"{content_version}-{playlist.get('snapshot_id', '')}"
+        # Keyed on the playlist's own version only (snapshot_id), not library
+        # totals: liking a track must not invalidate every playlist cache.
+        return self.__content_checksum("playlist", playlist_checksum)
+
     def __get_playlist_details(self, playlist_id: str) -> Playlist:
         playlist = self.__get_playlist_summary(playlist_id)
         cache_str = f"spotify.playlistdetails.{playlist['id']}"
-        is_spotify_curated = playlist.get("owner", {}).get("id") == "spotify"
-        content_version = playlist.get("snapshot_id") or playlist["tracks"]["total"]
-        # Spotify-curated playlists can lag their snapshot_id, so use a short
-        # time bucket. That keeps dynamic paging useful without pinning Daylist
-        # or Daily Mixes behind a 30-day cache.
-        curated_bucket = f"-curated-{int(time.time() // 300)}" if is_spotify_curated else ""
-        playlist_checksum = f"{content_version}-{playlist.get('snapshot_id', '')}{curated_bucket}"
-        # Keyed on the playlist's own version only (snapshot_id), not library
-        # totals: liking a track must not invalidate every playlist cache.
-        checksum = self.__content_checksum("playlist", playlist_checksum)
+        checksum = self.__playlist_details_checksum(playlist)
         cached = self.__chunked_cache_get(cache_str, checksum)
         playlist_details, cached_items = cached if cached else (None, None)
         if isinstance(playlist_details, dict) and isinstance(playlist_details.get("tracks"), dict):
@@ -2350,11 +2460,16 @@ class PluginContent:
         target_url = (
             self.__current_request_url() if self.__action == self.browse_playlist.__name__ else ""
         )
-        if (
+        cache_usable = bool(
             playlist_details
             and isinstance(cached_items, list)
             and (expected_total == 0 or len(cached_items) > 0)
-        ):
+        )
+        if self.__is_stream_rows():
+            return self.__playlist_stream_details(
+                playlist, playlist_details if cache_usable else None, expected_total
+            )
+        if cache_usable:
             cache_log(
                 f"Retrieved {len(cached_items)} cached playlist details"
                 f' for "{playlist["name"]}".'
@@ -2406,6 +2521,38 @@ class PluginContent:
 
         return playlist_details
 
+    def __playlist_stream_details(
+        self, playlist: Playlist, cached: Optional[Dict[str, Any]], total: int
+    ) -> Playlist:
+        """Return every row of the playlist for a queue fill.
+
+        The fill starts from a current cached listing and fetches only the missing
+        pages. The fill never writes the cache: the listing continuation owns those writes.
+        """
+        details, items, loaded = playlist, [], 0
+        if cached is not None and cached.get(SAVED_TRACKS_SOURCE_KEY) == self.__saved_tracks_source():
+            details, items = cached, list(cached["tracks"]["items"])
+            loaded = (
+                total
+                if cached["tracks"].get(DYNAMIC_PAGING_COMPLETE_KEY)
+                else int(cached["tracks"].get(DYNAMIC_PAGING_LOADED_KEY) or len(items))
+            )
+        if loaded < total:
+            def _fetch(page_offset: int):
+                raw = self.__get_playlist_items_page(
+                    playlist["id"], offset=page_offset, limit=PLAYLIST_ITEMS_PAGE_LIMIT
+                )
+                return raw, (self.__prepare_playlist_items_page(playlist, raw) if raw else [])
+
+            for _page_offset, (raw_items, prepared) in self.__iter_pages_in_order(
+                loaded, total, _fetch, xbmc.Monitor(), step=PLAYLIST_ITEMS_PAGE_LIMIT
+            ):
+                if not raw_items:
+                    break
+                items += prepared
+        details["tracks"]["items"] = items
+        return details
+
     def __store_playlist_details(
         self,
         cache_str: str,
@@ -2415,16 +2562,65 @@ class PluginContent:
         first_dirty_item: int = 0,
     ) -> None:
         head = dict(playlist)
+        head[SAVED_TRACKS_SOURCE_KEY] = self.__saved_tracks_source()
         head["tracks"] = {
             key: value for key, value in (playlist.get("tracks") or {}).items() if key != "items"
         }
+        is_spotify_curated = (playlist.get("owner") or {}).get("id") == "spotify"
+        extra = {"expiration": PLAYLIST_CURATED_CACHE_EXPIRATION} if is_spotify_curated else {}
         self.__chunked_cache_set(
-            cache_str, head, items, checksum, first_dirty_item=first_dirty_item
+            cache_str, head, items, checksum, first_dirty_item=first_dirty_item, **extra
         )
+
+    def __revalidate_playlist_in_background(
+        self, playlist_id: str, cached_head: Dict[str, Any], target_url: str
+    ) -> None:
+        prop_key = f"{SWR_BUSY_PREFIX}playlist.{playlist_id}"
+        if self.__win.getProperty(prop_key):
+            return
+        self.__win.setProperty(prop_key, "busy")
+
+        def _revalidate():
+            try:
+                if utils.is_rate_limited() or xbmc.Monitor().abortRequested():
+                    return
+                summary = self.__get_playlist_summary(playlist_id)
+                old_snapshot = cached_head.get("snapshot_id") or ""
+                new_snapshot = summary.get("snapshot_id") or ""
+                old_total = int((cached_head.get("tracks") or {}).get("total") or 0)
+                new_total = int((summary.get("tracks") or {}).get("total") or 0)
+                if new_snapshot == old_snapshot and new_total == old_total:
+                    return
+                self.__get_playlist_details(playlist_id)
+                self.__refresh_active_listing(target_url)
+            except Exception as exc:
+                log_exception(exc, f"playlist SWR revalidation {playlist_id}")
+            finally:
+                self.__win.clearProperty(prop_key)
+
+        _start_background_thread(_revalidate)
 
     def browse_playlist(self) -> None:
         xbmcplugin.setContent(self.__addon_handle, "songs")
-        playlist_details = self.__get_playlist_details(self.__playlist_id)
+        playlist_details = None
+        if not self.__is_stream_rows():
+            cache_str = f"spotify.playlistdetails.{self.__playlist_id}"
+            cached = self.__chunked_cache_get(cache_str, "")
+            if (
+                cached
+                and isinstance(cached[0], dict)
+                and isinstance(cached[0].get("tracks"), dict)
+                and cached[0].get(SAVED_TRACKS_SOURCE_KEY) == self.__saved_tracks_source()
+                and cached[0]["tracks"].get(DYNAMIC_PAGING_COMPLETE_KEY)
+                and cached[1]
+            ):
+                playlist_details = cached[0]
+                playlist_details["tracks"]["items"] = cached[1]
+                self.__revalidate_playlist_in_background(
+                    self.__playlist_id, playlist_details, self.__current_request_url()
+                )
+        if playlist_details is None:
+            playlist_details = self.__get_playlist_details(self.__playlist_id)
         xbmcplugin.setPluginCategory(self.__addon_handle, playlist_details.get("name", ""))
         xbmcplugin.setProperty(self.__addon_handle, "FolderName", playlist_details["name"])
         items = playlist_details["tracks"]["items"]
@@ -2437,35 +2633,60 @@ class PluginContent:
         playlist_details = self.__get_playlist_summary(self.__playlist_id)
         total = int(playlist_details.get("tracks", {}).get("total") or 0)
         owner = play_queue_start_session(total)
-        page_limit = 50
+        first_page_limit = DYNAMIC_PAGE_LIMIT
+        bg_page_limit = PLAYLIST_ITEMS_PAGE_LIMIT
         monitor = xbmc.Monitor()
         offset = 0
         first_items = []
+        cached_remaining: List[Dict[str, Any]] = []
+        cache_str = f"spotify.playlistdetails.{playlist_details['id']}"
+        cached = self.__chunked_cache_get(cache_str, self.__playlist_details_checksum(playlist_details))
+        cached_tracks: List[Dict[str, Any]] = []
+        cached_loaded = 0
+        cached_complete = False
+        if cached and isinstance(cached[0], dict) and isinstance(cached[0].get("tracks"), dict):
+            cached_tracks = list(cached[1] or [])
+            cached_loaded = int(
+                cached[0]["tracks"].get(DYNAMIC_PAGING_LOADED_KEY) or len(cached_tracks)
+            )
+            cached_complete = bool(cached[0]["tracks"].get(DYNAMIC_PAGING_COMPLETE_KEY))
         try:
-            # Raw offsets advance even when a page contains no playable tracks.
-            while offset == 0 or offset < total:
-                if monitor.abortRequested() or play_queue_session_id() != owner:
-                    return
-                raw_items = self.__get_playlist_items_page(
-                    playlist_details["id"], offset=offset, limit=page_limit
-                )
-                if not raw_items:
-                    break
-                offset += len(raw_items)
-                tracks = self.__prepare_playlist_items_page(
-                    playlist_details,
-                    raw_items,
-                    include_context_items=False,
-                    include_artist_fanart=False,
-                )
-                for track in tracks:
+            if cached_tracks:
+                for index, track in enumerate(cached_tracks):
                     if monitor.abortRequested() or play_queue_session_id() != owner:
                         return
                     item = self.__get_track_item(track, True, queue_owner=owner)
                     if item is not None:
                         first_items.append(item)
-                if first_items:
-                    break
+                        if len(first_items) >= first_page_limit:
+                            cached_remaining = cached_tracks[index + 1 :]
+                            break
+                offset = total if cached_complete else cached_loaded
+            if not first_items:
+                # Raw offsets advance even when a page contains no playable tracks.
+                while offset == 0 or offset < total:
+                    if monitor.abortRequested() or play_queue_session_id() != owner:
+                        return
+                    raw_items = self.__get_playlist_items_page(
+                        playlist_details["id"], offset=offset, limit=first_page_limit
+                    )
+                    if not raw_items:
+                        break
+                    offset += len(raw_items)
+                    tracks = self.__prepare_playlist_items_page(
+                        playlist_details,
+                        raw_items,
+                        include_context_items=False,
+                        include_artist_fanart=False,
+                    )
+                    for track in tracks:
+                        if monitor.abortRequested() or play_queue_session_id() != owner:
+                            return
+                        item = self.__get_track_item(track, True, queue_owner=owner)
+                        if item is not None:
+                            first_items.append(item)
+                    if first_items:
+                        break
             if monitor.abortRequested():
                 return
             with play_queue_session_guard(owner) as win:
@@ -2488,7 +2709,7 @@ class PluginContent:
                     return
                 log_msg(f"Start playing playlist '{playlist_details['name']}'.")
                 xbmc.Player().play(kodi_playlist)
-            if total <= offset:
+            if not cached_remaining and total <= offset:
                 play_queue_mark_original_complete(owner)
                 return
         except Exception:
@@ -2500,12 +2721,42 @@ class PluginContent:
             monitor = xbmc.Monitor()
             next_offset = offset
             loaded = loaded_count
+
+            def _append_batch(tracks_batch: List[Dict[str, Any]]) -> bool:
+                nonlocal loaded
+                for chunk in get_chunks(tracks_batch, 50):
+                    if monitor.abortRequested():
+                        return False
+                    built = []
+                    for track in chunk:
+                        if monitor.abortRequested():
+                            return False
+                        try:
+                            item = self.__get_track_item(track, True, queue_owner=owner)
+                        except Exception:
+                            continue
+                        if item is not None:
+                            built.append(item)
+                    if not built:
+                        continue
+                    with play_queue_session_guard(owner) as win:
+                        if win is None or monitor.abortRequested():
+                            return False
+                        for url, listitem in built:
+                            kodi_playlist.add(url, listitem)
+                            loaded += 1
+                    play_queue_report_loaded(loaded, owner)
+                return True
+
             try:
+                if cached_remaining:
+                    if not _append_batch(cached_remaining):
+                        return
                 while total > next_offset:
                     if monitor.abortRequested() or play_queue_session_id() != owner:
                         return
                     raw_page = self.__get_playlist_items_page(
-                        playlist_details["id"], offset=next_offset, limit=page_limit
+                        playlist_details["id"], offset=next_offset, limit=bg_page_limit
                     )
                     if not raw_page:
                         return
@@ -2515,23 +2766,9 @@ class PluginContent:
                         include_context_items=False,
                         include_artist_fanart=False,
                     )
-                    for track in tracks:
-                        if monitor.abortRequested():
-                            return
-                        try:
-                            item = self.__get_track_item(track, True, queue_owner=owner)
-                        except Exception:
-                            continue
-                        with play_queue_session_guard(owner) as win:
-                            if win is None or monitor.abortRequested():
-                                return
-                            if item is not None:
-                                url, listitem = item
-                                kodi_playlist.add(url, listitem)
-                                loaded += 1
-                        xbmc.sleep(2)
+                    if not _append_batch(tracks):
+                        return
                     next_offset += len(raw_page)
-                    play_queue_report_loaded(loaded, owner)
             finally:
                 if not monitor.abortRequested():
                     play_queue_mark_original_complete(owner)
@@ -3375,6 +3612,7 @@ class PluginContent:
     ) -> None:
         default_album_icon = os.path.join(self.__addon_icon_path, MUSIC_ALBUMS_ICON)
         self.__apply_relation_overrides(albums, self.ALBUM_RELATION_FIELDS)
+        list_items = []
         for track in albums:
             label = self.__get_track_name(track, append_artist_to_label)
             li = xbmcgui.ListItem(label, path=track["url"], offscreen=True)
@@ -3394,23 +3632,33 @@ class PluginContent:
             li.addContextMenuItems(
                 self.__get_album_track_context_menu_items(track, track.get("saved")), True
             )
-            xbmcplugin.addDirectoryItem(
-                handle=self.__addon_handle, url=track["url"], listitem=li, isFolder=True
+            list_items.append((track["url"], li, True))
+        if list_items:
+            xbmcplugin.addDirectoryItems(
+                self.__addon_handle, list_items, totalItems=len(list_items)
             )
 
     def __prepare_artist_listitems(
-        self, artists: List[Dict[str, Any]], is_followed: bool = False
+        self,
+        artists: List[Dict[str, Any]],
+        is_followed: bool = False,
+        known_followed_artist_ids: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
         artists = [a for a in artists if a]
         followed_artists: Dict[str, Optional[bool]] = {}
         if not is_followed:
-            followed_artists = self.__get_followed_artist_states_for_page(
-                [
-                    (a.get("artist") or a).get("id")
-                    for a in artists
-                    if isinstance(a.get("artist") or a, dict)
-                ]
-            )
+            artist_ids = [
+                (a.get("artist") or a).get("id")
+                for a in artists
+                if isinstance(a.get("artist") or a, dict) and (a.get("artist") or a).get("id")
+            ]
+            if known_followed_artist_ids is not None:
+                followed_artists = {
+                    artist_id: artist_id in known_followed_artist_ids for artist_id in artist_ids
+                }
+                self.__set_relation_cache_many("followedartist", followed_artists)
+            else:
+                followed_artists = self.__get_followed_artist_states_for_page(artist_ids)
         relation_ts = time.time()
         for artist in artists:
             if artist.get("artist"):
@@ -3497,6 +3745,7 @@ class PluginContent:
     def __add_artist_listitems(self, artists: List[Dict[str, Any]]) -> None:
         default_artist_icon = os.path.join(self.__addon_icon_path, MUSIC_ARTISTS_ICON)
         self.__apply_relation_overrides(artists, self.ARTIST_RELATION_FIELDS)
+        list_items = []
         for item in artists:
             li = xbmcgui.ListItem(item["name"], path=item["url"], offscreen=True)
             tag = li.getMusicInfoTag()
@@ -3514,12 +3763,10 @@ class PluginContent:
             li.addContextMenuItems(
                 self.__get_artist_context_menu_items(item, item.get("followed")), True
             )
-            xbmcplugin.addDirectoryItem(
-                handle=self.__addon_handle,
-                url=item["url"],
-                listitem=li,
-                isFolder=True,
-                totalItems=len(artists),
+            list_items.append((item["url"], li, True))
+        if list_items:
+            xbmcplugin.addDirectoryItems(
+                self.__addon_handle, list_items, totalItems=len(list_items)
             )
 
     def __prepare_playlist_listitems(
@@ -3674,6 +3921,7 @@ class PluginContent:
         default_playlist_icon = os.path.join(self.__addon_icon_path, MUSIC_PLAYLISTS_ICON)
         addon_fanart = os.path.join(self.__addon_icon_path, "fanart.jpg")
         self.__apply_relation_overrides(playlists, self.PLAYLIST_RELATION_FIELDS)
+        list_items = []
         for item in playlists:
             if group_label:
                 item["label2"] = group_label
@@ -3688,8 +3936,10 @@ class PluginContent:
             art = _art_for_item(item.get("thumb") or "", default_playlist_icon)
             art["fanart"] = art.get("fanart") or addon_fanart
             li.setArt(art)
-            xbmcplugin.addDirectoryItem(
-                handle=self.__addon_handle, url=item["url"], listitem=li, isFolder=True
+            list_items.append((item["url"], li, True))
+        if list_items:
+            xbmcplugin.addDirectoryItems(
+                self.__addon_handle, list_items, totalItems=len(list_items)
             )
 
     def browse_artist_everything(self) -> None:
@@ -3702,11 +3952,15 @@ class PluginContent:
         )
         cache_str = f"spotify.artisttracks.{self.__artist_id}"
         checksum = self.__content_checksum("artisttracks", self.__user_country)
-        tracks = self.cache.get(cache_str, checksum=checksum)
+        tracks = self.cache.get(cache_str, checksum=checksum, mem_cache=False)
         if tracks is None:
             tracks = self.__prepare_track_listitems(tracks=self.__get_artist_tracks())
             self.cache.set(
-                cache_str, tracks, checksum=checksum, expiration=ARTIST_CONTENT_CACHE_EXPIRATION
+                cache_str,
+                tracks,
+                checksum=checksum,
+                expiration=ARTIST_CONTENT_CACHE_EXPIRATION,
+                mem_cache=False,
             )
         else:
             cache_log(f'Retrieved {len(tracks)} cached tracks for artist "{self.__artist_id}".')
@@ -3724,21 +3978,39 @@ class PluginContent:
         Guest appearances stay out: other artists' compilations add hundreds of releases.
         """
         album_ids = self.__get_artist_album_ids("album,single,compilation")
-        track_ids = []
-        for chunk in get_chunks(album_ids, 20):
-            for album in self.__spotipy.albums(chunk, market=self.__user_country)["albums"]:
+        album_chunks = get_chunks(album_ids, 20)
+        album_pages = self.__map_chunks(
+            lambda chunk: self.__spotipy.albums(chunk, market=self.__user_country)["albums"],
+            album_chunks,
+        )
+
+        track_ids: List[str] = []
+        seen_track_ids: Set[str] = set()
+        for page in album_pages:
+            for album in page:
                 if not album:
                     continue
-                track_ids += [
-                    track["id"]
-                    for track in self.__get_album_track_items(album)
-                    if any(artist.get("id") == self.__artist_id for artist in track.get("artists") or [])
-                ]
+                for track in self.__get_album_track_items(album):
+                    if any(
+                        artist.get("id") == self.__artist_id
+                        for artist in track.get("artists") or []
+                    ):
+                        tid = track["id"]
+                        if tid not in seen_track_ids:
+                            seen_track_ids.add(tid)
+                            track_ids.append(tid)
+
+        track_chunks = get_chunks(track_ids, 50)
+        track_pages = self.__map_chunks(
+            lambda chunk: self.__spotipy.tracks(chunk, market=self.__user_country)["tracks"],
+            track_chunks,
+        )
+
         tracks = []
         recordings = set()
         # The release that Spotify lists first keeps a recording that several releases share.
-        for chunk in get_chunks(track_ids, 50):
-            for track in self.__spotipy.tracks(chunk, market=self.__user_country)["tracks"]:
+        for page in track_pages:
+            for track in page:
                 if not track:
                     continue
                 recording = (track.get("external_ids") or {}).get("isrc") or track["id"]
@@ -3837,7 +4109,7 @@ class PluginContent:
         raw_items = list(first_page.get("items") or [])
         cache_str = f"spotify.savedalbums.{self.__userid}"
         checksum = self.__saved_albums_cache_checksum(total, raw_items)
-        albums = self.cache.get(cache_str, checksum=checksum)
+        albums = self.cache.get(cache_str, checksum=checksum, mem_cache=False)
         if isinstance(albums, list) and (len(albums) > 0 or total == 0):
             cache_log(f'Retrieved {len(albums)} cached albums for user "{self.__userid}".')
             return albums
@@ -3870,7 +4142,7 @@ class PluginContent:
             albums=album_objects,
             known_saved_album_ids={album["id"] for album in album_objects},
         )
-        self.cache.set(cache_str, albums, checksum=checksum)
+        self.cache.set(cache_str, albums, checksum=checksum, mem_cache=False)
         cache_log(f'Retrieved {_get_len(albums)} UNCACHED albums for user "{self.__userid}".')
         return albums
 
@@ -3960,6 +4232,44 @@ class PluginContent:
         seen = set(fresh_ids)
         return list(fresh) + [track for track in stale if track.get("id") not in seen], False
 
+    def __saved_tracks_stream_rows(self, cached, first_raw_items, total: int):
+        """Return every saved track for a queue fill.
+
+        The fill starts from a current cached listing, or else from the first page,
+        and fetches only the missing pages. The fill never writes the cache.
+        """
+        if (
+            cached
+            and cached[0].get(SAVED_TRACKS_SOURCE_KEY) == self.__saved_tracks_source()
+            and (total == 0 or cached[1])
+        ):
+            collection, shown = cached
+            if collection.get(DYNAMIC_PAGING_COMPLETE_KEY):
+                return shown
+            # The previous listing below the fresh part is replaced by the fetched pages.
+            exact = shown[: min(len(shown), int(collection.get(SAVED_TRACKS_EXACT_KEY, len(shown))))]
+            loaded = int(collection.get(DYNAMIC_PAGING_LOADED_KEY) or len(exact))
+        else:
+            exact = self.__prepare_saved_track_items_page(first_raw_items)
+            loaded = len(first_raw_items)
+        exact_ids = {track.get("id") for track in exact}
+
+        def _fetch(page_offset: int):
+            page = self.__get_saved_tracks_page(offset=page_offset, limit=DYNAMIC_PAGE_LIMIT)
+            return page, self.__prepare_saved_track_items_page(page.get("items") or [])
+
+        for _page_offset, (page, prepared) in self.__iter_pages_in_order(
+            loaded, total, _fetch, xbmc.Monitor()
+        ):
+            if not page.get("items"):
+                break
+            for track in prepared:
+                # A like between two page requests shifts items by one.
+                if track.get("id") not in exact_ids:
+                    exact_ids.add(track.get("id"))
+                    exact.append(track)
+        return exact
+
     def __start_saved_tracks_continuation(
         self,
         cache_str: str,
@@ -4040,10 +4350,10 @@ class PluginContent:
         )
 
     def __get_saved_tracks(self):
+        cache_str = f"spotify.savedtracks.{self.__userid}"
         first_page = self.__get_saved_tracks_page(offset=0, limit=DYNAMIC_PAGE_LIMIT)
         total = int(first_page.get("total") or 0)
         raw_items = first_page.get("items") or []
-        cache_str = f"spotify.savedtracks.{self.__userid}"
         checksum = self.__saved_tracks_cache_checksum(total, raw_items)
         target_url = (
             self.__current_request_url()
@@ -4052,6 +4362,8 @@ class PluginContent:
         )
 
         cached = self.__chunked_cache_get(cache_str, checksum)
+        if self.__is_stream_rows():
+            return self.__saved_tracks_stream_rows(cached, raw_items, total)
         if cached:
             collection, tracks = cached
             collection["items"] = tracks
@@ -4112,6 +4424,28 @@ class PluginContent:
             cache_str, head, items, checksum, first_dirty_item=first_dirty_item
         )
 
+    def __revalidate_saved_tracks_in_background(
+        self, cached_ids: List[str], target_url: str
+    ) -> None:
+        prop_key = f"{SWR_BUSY_PREFIX}savedtracks.{self.__userid}"
+        if self.__win.getProperty(prop_key):
+            return
+        self.__win.setProperty(prop_key, "busy")
+
+        def _revalidate():
+            try:
+                if utils.is_rate_limited() or xbmc.Monitor().abortRequested():
+                    return
+                updated = self.__get_saved_tracks()
+                if [t.get("id") for t in updated] != cached_ids:
+                    self.__refresh_active_listing(target_url)
+            except Exception as exc:
+                log_exception(exc, "saved tracks SWR revalidation")
+            finally:
+                self.__win.clearProperty(prop_key)
+
+        _start_background_thread(_revalidate)
+
     def browse_saved_tracks(self) -> None:
         xbmcplugin.setContent(self.__addon_handle, "songs")
         xbmcplugin.setProperty(
@@ -4119,7 +4453,23 @@ class PluginContent:
             "FolderName",
             self.__addon.getLocalizedString(LIKED_SONGS_STR_ID),
         )
-        tracks = self.__get_saved_tracks()
+        tracks = None
+        if not self.__is_stream_rows():
+            cache_str = f"spotify.savedtracks.{self.__userid}"
+            cached = self.__chunked_cache_get(cache_str, "")
+            if (
+                cached
+                and isinstance(cached[0], dict)
+                and cached[0].get(SAVED_TRACKS_SOURCE_KEY) == self.__saved_tracks_source()
+                and cached[0].get(DYNAMIC_PAGING_COMPLETE_KEY)
+                and cached[1]
+            ):
+                tracks = cached[1]
+                self.__revalidate_saved_tracks_in_background(
+                    [t.get("id") for t in tracks], self.__current_request_url()
+                )
+        if tracks is None:
+            tracks = self.__get_saved_tracks()
         self.__add_track_listitems(tracks, True)
         xbmcplugin.addSortMethod(self.__addon_handle, xbmcplugin.SORT_METHOD_UNSORTED)
         xbmcplugin.endOfDirectory(handle=self.__addon_handle)
@@ -4146,24 +4496,33 @@ class PluginContent:
         followed_page = self.__spotipy.current_user_followed_artists(limit=50) or {}
         cache_str = f"spotify.savedartists.{self.__userid}"
         checksum = self.__saved_artists_cache_checksum(saved_albums_page, followed_page)
-        artists = self.cache.get(cache_str, checksum=checksum)
+        artists = self.cache.get(cache_str, checksum=checksum, mem_cache=False)
         if artists:
             cache_log(f'Retrieved {len(artists)} cached saved artists for user "{self.__userid}".')
         else:
             saved_albums = self.__get_saved_albums(first_page=saved_albums_page)
             followed_artists = self.__get_followed_artists(first_page=followed_page)
-            all_artist_ids = []
-            artists = []
+            known_followed_ids = {
+                artist["id"] for artist in followed_artists if isinstance(artist, dict) and artist.get("id")
+            }
+            all_artist_ids: List[str] = []
+            all_artist_id_set: Set[str] = set()
             for item in saved_albums:
                 for artist in item["artists"]:
-                    if artist["id"] not in all_artist_ids:
-                        all_artist_ids.append(artist["id"])
+                    artist_id = artist["id"]
+                    if artist_id not in all_artist_id_set:
+                        all_artist_id_set.add(artist_id)
+                        all_artist_ids.append(artist_id)
+            raw_artists = []
             for chunk in get_chunks(all_artist_ids, 50):
-                artists += self.__prepare_artist_listitems(self.__spotipy.artists(chunk)["artists"])
+                raw_artists += self.__spotipy.artists(chunk)["artists"]
+            artists = self.__prepare_artist_listitems(
+                raw_artists, known_followed_artist_ids=known_followed_ids
+            )
             for artist in followed_artists:
-                if not artist["id"] in all_artist_ids:
+                if artist["id"] not in all_artist_id_set:
                     artists.append(artist)
-            self.cache.set(cache_str, artists, checksum=checksum)
+            self.cache.set(cache_str, artists, checksum=checksum, mem_cache=False)
             cache_log(
                 f'Retrieved {_get_len(artists)} UNCACHED saved artists for user "{self.__userid}".'
             )
@@ -4191,7 +4550,7 @@ class PluginContent:
         head = (first_items[0] or {}).get("id") if first_items else ""
         checksum = f"{artists['artists']['total']}-{head or ''}"
 
-        cached_artists = self.cache.get(cache_str, checksum=checksum)
+        cached_artists = self.cache.get(cache_str, checksum=checksum, mem_cache=False)
         if cached_artists:
             artists = cached_artists
             cache_log(
@@ -4206,7 +4565,7 @@ class PluginContent:
                 after = result["artists"]["cursors"]["after"]
                 count += 50
             artists = self.__prepare_artist_listitems(artists["artists"]["items"], is_followed=True)
-            self.cache.set(cache_str, artists, checksum=checksum)
+            self.cache.set(cache_str, artists, checksum=checksum, mem_cache=False)
             cache_log(
                 f'Retrieved {_get_len(artists)} UNCACHED followed artists for user "{self.__userid}".'
             )
@@ -4321,8 +4680,11 @@ class PluginContent:
         items = (result.get(section) or {}).get("items") or []
         return [item for item in items if item]
 
-    def __add_search_next_page(self, query: str, section: str, field: str) -> None:
-        page = self.__get_search_results(query).get(section) or {}
+    def __add_search_next_page(
+        self, query: str, section: str, field: str, result: Optional[Dict[str, Any]] = None
+    ) -> None:
+        search_result = result if result is not None else self.__get_search_results(query)
+        page = search_result.get(section) or {}
         returned = len(page.get("items") or [])
         offset = self.__offset + returned
         if not returned or offset >= (page.get("total") or 0):
@@ -4335,7 +4697,7 @@ class PluginContent:
                 "limit": self.__limit,
             }
         )
-        li = xbmcgui.ListItem(self.__localized(NEXT_PAGE_STR_ID), path=url)
+        li = xbmcgui.ListItem(self.__localized(NEXT_PAGE_STR_ID), path=url, offscreen=True)
         li.setProperty("IsPlayable", "false")
         xbmcplugin.addDirectoryItem(
             handle=self.__addon_handle, url=url, listitem=li, isFolder=True
@@ -4349,11 +4711,13 @@ class PluginContent:
             xbmc.getLocalizedString(KODI_ARTISTS_STR_ID),
         )
 
-        artists = self.__prepare_artist_listitems(self.__search_items(self.__artist_id, "artists"))
+        search_result = self.__get_search_results(self.__artist_id)
+        raw_items = [item for item in ((search_result.get("artists") or {}).get("items") or []) if item]
+        artists = self.__prepare_artist_listitems(raw_items)
         self.__add_artist_listitems(artists)
 
         xbmcplugin.addSortMethod(self.__addon_handle, xbmcplugin.SORT_METHOD_UNSORTED)
-        self.__add_search_next_page(self.__artist_id, "artists", "artistid")
+        self.__add_search_next_page(self.__artist_id, "artists", "artistid", result=search_result)
         xbmcplugin.endOfDirectory(handle=self.__addon_handle)
 
     def search_tracks(self) -> None:
@@ -4364,13 +4728,13 @@ class PluginContent:
             xbmc.getLocalizedString(KODI_SONGS_STR_ID),
         )
 
-        tracks = self.__prepare_track_listitems(
-            tracks=self.__search_items(self.__track_id, "tracks")
-        )
+        search_result = self.__get_search_results(self.__track_id)
+        raw_items = [item for item in ((search_result.get("tracks") or {}).get("items") or []) if item]
+        tracks = self.__prepare_track_listitems(tracks=raw_items)
         self.__add_track_listitems(tracks, True)
 
         xbmcplugin.addSortMethod(self.__addon_handle, xbmcplugin.SORT_METHOD_UNSORTED)
-        self.__add_search_next_page(self.__track_id, "tracks", "trackid")
+        self.__add_search_next_page(self.__track_id, "tracks", "trackid", result=search_result)
         xbmcplugin.endOfDirectory(handle=self.__addon_handle)
 
     def search_albums(self) -> None:
@@ -4383,19 +4747,20 @@ class PluginContent:
 
         # Simplified album objects from /search are enough for the listing
         # (only popularity is missing); no /albums?ids= re-fetch.
-        albums = self.__prepare_album_listitems(
-            albums=self.__search_items(self.__album_id, "albums")
-        )
+        search_result = self.__get_search_results(self.__album_id)
+        raw_items = [item for item in ((search_result.get("albums") or {}).get("items") or []) if item]
+        albums = self.__prepare_album_listitems(albums=raw_items)
         self.__add_album_listitems(albums, True)
 
         xbmcplugin.addSortMethod(self.__addon_handle, xbmcplugin.SORT_METHOD_UNSORTED)
-        self.__add_search_next_page(self.__album_id, "albums", "albumid")
+        self.__add_search_next_page(self.__album_id, "albums", "albumid", result=search_result)
         xbmcplugin.endOfDirectory(handle=self.__addon_handle)
 
     def search_playlists(self) -> None:
         xbmcplugin.setContent(self.__addon_handle, "files")
 
-        items = self.__search_items(self.__playlist_id, "playlists")
+        search_result = self.__get_search_results(self.__playlist_id)
+        items = [item for item in ((search_result.get("playlists") or {}).get("items") or []) if item]
 
         xbmcplugin.setProperty(
             self.__addon_handle,
@@ -4404,7 +4769,7 @@ class PluginContent:
         )
         playlists = self.__prepare_playlist_listitems(items)
         self.__add_playlist_listitems(playlists)
-        self.__add_search_next_page(self.__playlist_id, "playlists", "playlistid")
+        self.__add_search_next_page(self.__playlist_id, "playlists", "playlistid", result=search_result)
         xbmcplugin.endOfDirectory(handle=self.__addon_handle)
 
     def search(self) -> None:
@@ -4457,7 +4822,7 @@ class PluginContent:
             )
         )
         for item in items:
-            li = xbmcgui.ListItem(item[0], path=item[1])
+            li = xbmcgui.ListItem(item[0], path=item[1], offscreen=True)
             li.setProperty("do_not_analyze", "true")
             li.setProperty("IsPlayable", "false")
             li.addContextMenuItems([], True)

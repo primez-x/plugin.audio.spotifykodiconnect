@@ -23,50 +23,263 @@ _STDERR_PENDING_MAX_CHARS = 8192
 _RETAIN_IDLE_SECONDS = 60.0
 
 
+_UNSET = object()
+_TMPFS_PCM_DIR = "/dev/shm"
+_TMPFS_HEADROOM_BYTES = 64 * 1024 * 1024
+# tmpfs pages are RAM. The PCM store goes to disk unless this much RAM stays free.
+_TMPFS_MIN_AVAILABLE_RAM_BYTES = 384 * 1024 * 1024
+_MEMINFO_PATH = "/proc/meminfo"
+_POSIX_PREAD_PWRITE = hasattr(os, "pread") and hasattr(os, "pwrite")
+
+
 def _account_identity(spotty):
     reader = getattr(spotty, "get_spotty_credentials_identity", None)
     return reader() if callable(reader) else None
 
 
-class _PCMFile:
-    """One anonymous store with serialized portable offset I/O."""
+def _is_verified_tmpfs(path: str) -> bool:
+    """Return True when path is an accessible directory backed by tmpfs."""
+    if not path or not os.path.isdir(path) or not os.access(path, os.W_OK | os.X_OK):
+        return False
+    try:
+        target = os.path.realpath(path)
+        best_mount = ""
+        best_fstype = ""
+        with open("/proc/self/mounts", "r", encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mount_point = parts[1].replace("\\040", " ")
+                if target == mount_point or (
+                    mount_point == "/" or target.startswith(mount_point + "/")
+                ):
+                    if len(mount_point) > len(best_mount):
+                        best_mount = mount_point
+                        best_fstype = parts[2]
+        return best_fstype == "tmpfs"
+    except OSError:
+        return False
 
-    def __init__(self, capacity, release):
+
+def _available_ram_bytes():
+    """Return MemAvailable from /proc/meminfo in bytes, or None when unknown."""
+    try:
+        with open(_MEMINFO_PATH, "r", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _tmpfs_has_space(path: str, required_bytes: int) -> bool:
+    if not hasattr(os, "statvfs"):
+        return False
+    available_ram = _available_ram_bytes()
+    if available_ram is None or available_ram < required_bytes + _TMPFS_MIN_AVAILABLE_RAM_BYTES:
+        return False
+    try:
+        st = os.statvfs(path)
+        free_bytes = st.f_bavail * st.f_frsize
+        return free_bytes >= required_bytes + _TMPFS_HEADROOM_BYTES
+    except OSError:
+        return False
+
+
+class _PCMFile:
+    """One anonymous store with concurrent POSIX pread/pwrite offset I/O."""
+
+    def __init__(self, capacity, release, directory=None):
         from utils import ADDON_DATA_PATH
 
         self.capacity = capacity
         self._release = release
         self._lock = threading.Lock()
-        directory = os.path.join(ADDON_DATA_PATH, "spotty-cache")
-        os.makedirs(directory, mode=0o700, exist_ok=True)
+        self._io_cond = threading.Condition()
+        self._active_io = 0
+        self._closing = False
+        self._closed = False
+        if directory is None:
+            directory = os.path.join(ADDON_DATA_PATH, "spotty-cache")
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        self._directory = directory
         self._file = tempfile.TemporaryFile(mode="w+b", buffering=0, dir=directory)
+        self._fd = None
+        if _POSIX_PREAD_PWRITE:
+            try:
+                self._fd = self._file.fileno()
+            except (AttributeError, OSError, ValueError):
+                self._fd = None
+
+    def _enter_io(self):
+        with self._io_cond:
+            if self._closing or self._closed:
+                raise ValueError("I/O operation on closed PCM store")
+            self._active_io += 1
+
+    def _exit_io(self):
+        with self._io_cond:
+            self._active_io -= 1
+            if self._active_io == 0 and self._closing:
+                self._io_cond.notify_all()
+
+    def _pwrite(self, offset, view):
+        if self._fd is not None:
+            return os.pwrite(self._fd, view, offset)
+        with self._lock:
+            self._file.seek(offset)
+            return self._file.write(view)
+
+    def _pread(self, offset, size):
+        if self._fd is not None:
+            return os.pread(self._fd, size, offset)
+        with self._lock:
+            self._file.seek(offset)
+            return self._file.read(size)
 
     def append(self, offset, data):
         if offset < 0 or offset + len(data) > self.capacity:
             raise OSError("PCM exceeds declared WAV length")
-        with self._lock:
-            self._file.seek(offset)
+        self._enter_io()
+        try:
             view = memoryview(data)
+            pos = offset
             while view:
-                count = self._file.write(view)
+                count = self._pwrite(pos, view)
                 if count is None or count <= 0 or count > len(view):
                     raise OSError("Incomplete PCM write")
+                pos += count
                 view = view[count:]
+        finally:
+            self._exit_io()
 
     def read(self, offset, size):
-        with self._lock:
-            self._file.seek(offset)
-            data = self._file.read(size)
+        if size <= 0:
+            return b""
+        self._enter_io()
+        try:
+            data = self._pread(offset, size)
             if len(data) != size:
                 raise OSError("Incomplete committed PCM read")
             return data
+        finally:
+            self._exit_io()
 
     def close(self):
-        with self._lock:
-            if self._file.closed:
+        with self._io_cond:
+            if self._closed:
                 return
-            self._file.close()
+            self._closing = True
+            while self._active_io > 0:
+                self._io_cond.wait()
+            if self._closed:
+                return
+            self._closed = True
+            if not self._file.closed:
+                self._file.close()
             self._release(self.capacity)
+
+
+class _ChunkedRingBuffer:
+    """Rolling byte queue with O(1) prefix drops and memoryview slice reads."""
+
+    def __init__(self):
+        self._chunks = deque()
+        self._head_offset = 0
+        self._length = 0
+
+    def extend(self, data):
+        if not data:
+            return
+        chunk = bytes(data)
+        self._chunks.append(chunk)
+        self._length += len(chunk)
+
+    def drop_prefix(self, count: int) -> None:
+        if count <= 0:
+            return
+        if count >= self._length:
+            self.clear()
+            return
+        remaining = count
+        while remaining > 0 and self._chunks:
+            head = self._chunks[0]
+            avail = len(head) - self._head_offset
+            if remaining >= avail:
+                self._chunks.popleft()
+                self._head_offset = 0
+                remaining -= avail
+            else:
+                self._head_offset += remaining
+                remaining = 0
+        self._length -= count
+
+    def read(self, offset: int, size: int) -> bytes:
+        if size <= 0 or offset < 0 or offset >= self._length:
+            return b""
+        to_read = min(size, self._length - offset)
+        skip = self._head_offset + offset
+        parts = []
+        remaining = to_read
+        for chunk in self._chunks:
+            chunk_len = len(chunk)
+            if skip >= chunk_len:
+                skip -= chunk_len
+                continue
+            view = memoryview(chunk)
+            take = min(remaining, chunk_len - skip)
+            part = view[skip : skip + take]
+            skip = 0
+            remaining -= take
+            if not parts and remaining == 0:
+                return bytes(part)
+            parts.append(part)
+            if remaining == 0:
+                break
+        if not parts:
+            return b""
+        out = bytearray(to_read)
+        pos = 0
+        for part in parts:
+            end = pos + len(part)
+            out[pos:end] = part
+            pos = end
+        return bytes(out)
+
+    def clear(self):
+        self._chunks.clear()
+        self._head_offset = 0
+        self._length = 0
+
+    def __len__(self):
+        return self._length
+
+    def __bool__(self):
+        return self._length > 0
+
+    def __bytes__(self):
+        if not self._length:
+            return b""
+        if len(self._chunks) == 1:
+            chunk = self._chunks[0]
+            return chunk if self._head_offset == 0 else chunk[self._head_offset :]
+        out = bytearray(self._length)
+        pos = 0
+        offset = self._head_offset
+        for chunk in self._chunks:
+            view = memoryview(chunk)[offset:]
+            offset = 0
+            end = pos + len(view)
+            out[pos:end] = view
+            pos = end
+        return bytes(out)
+
+    def __eq__(self, other):
+        if isinstance(other, (bytes, bytearray)):
+            return self._length == len(other) and bytes(self) == other
+        return NotImplemented
 
 
 # Writer-side backpressure.  The writer stops pulling Spotty stdout once it is
@@ -199,34 +412,68 @@ class _SpottyStderrTail:
 
 
 def _find_resume_offset(ref: bytes, data: bytes, lo: int, hi: int):
-    """Return the byte offset in *data* just past its best match of *ref*.
+    """Return the byte offset in *data* just past the best match of *ref*.
 
-    Candidates are frame-aligned end offsets in [lo, hi].  A candidate must be
+    Candidates are frame-aligned end offsets in [lo, hi]. A candidate must be
     within _RESUME_SAMPLE_TOLERANCE on every sample; the lowest total
-    difference wins.  Returns None for near-silent references (ambiguous) or
+    difference wins. Returns None for near-silent references (ambiguous) or
     when nothing matches.
     """
+    ref_len = len(ref)
+    if ref_len == 0 or ref_len % 4 != 0:
+        return None
     ref_samples = array("h", ref)
     peak = max(ref_samples, key=abs, default=0)
     if abs(peak) < _RESUME_MIN_PEAK:
         return None
+    end_min = max(lo, ref_len)
+    if end_min % 4:
+        end_min += 4 - (end_min % 4)
+    aligned_data_len = len(data) - (len(data) % 4)
+    last = min(hi, aligned_data_len)
+    if end_min > last:
+        return None
+
+    # Exact-bytes fast path: C-level substring search wins with cost 0.
+    search_start = end_min - ref_len
+    search_end = last
+    pos = data.find(ref, search_start, search_end)
+    while pos >= 0:
+        if pos % 4 == 0:
+            return pos + ref_len
+        pos = data.find(ref, pos + 1, search_end)
+
     anchor = ref_samples.index(peak)
     count = len(ref_samples)
-    data_samples = array("h", data[: len(data) - len(data) % 4])
+    probe_indices = [anchor]
+    for candidate in (0, count // 3, (2 * count) // 3, count - 1):
+        if candidate not in probe_indices:
+            probe_indices.append(candidate)
+        if len(probe_indices) == 4:
+            break
+    while len(probe_indices) < 4:
+        probe_indices.append(anchor)
+    p0, p1, p2, p3 = probe_indices
+    v0, v1, v2, v3 = ref_samples[p0], ref_samples[p1], ref_samples[p2], ref_samples[p3]
+
+    data_samples = array("h", data[:aligned_data_len])
     tolerance = _RESUME_SAMPLE_TOLERANCE
     best = None
     best_cost = None
-    end = max(lo, len(ref)) // 4 * 4
-    last = min(hi, len(data_samples) * 2)
-    while end <= last:
-        first = (end - len(ref)) // 2
-        if abs(data_samples[first + anchor] - peak) <= tolerance:
+    first_start = (end_min - ref_len) // 2
+    first_end = (last - ref_len) // 2
+    for first in range(first_start, first_end + 1, 2):
+        if (
+            abs(data_samples[first + p0] - v0) <= tolerance
+            and abs(data_samples[first + p1] - v1) <= tolerance
+            and abs(data_samples[first + p2] - v2) <= tolerance
+            and abs(data_samples[first + p3] - v3) <= tolerance
+        ):
             diffs = list(map(abs, map(sub, data_samples[first : first + count], ref_samples)))
             if max(diffs) <= tolerance:
                 cost = sum(diffs)
                 if best_cost is None or cost < best_cost:
-                    best, best_cost = end, cost
-        end += 4
+                    best, best_cost = first * 2 + ref_len, cost
     return best
 
 
@@ -301,7 +548,7 @@ class SpottyDownloader:
         self._retained_idle = False
         self._ever_retained = False
 
-        self._buffer = bytearray()
+        self._buffer = _ChunkedRingBuffer()
         self._consumed_pos = 0  # furthest byte any consumer has read (abs, rel start_byte)
         self._trim_offset = 0  # absolute pos of buffer head (rel start_byte)
         self._consumer_positions = {}
@@ -420,7 +667,7 @@ class SpottyDownloader:
             size = max(0, min(int(size), 1048576, self.written_bytes - offset))
             if self._file_store is None:
                 index = offset - self._trim_offset
-                return bytes(self._buffer[index : index + size])
+                return self._buffer.read(index, size)
         try:
             data = self._file_store.read(offset, size)
         except (OSError, ValueError):
@@ -450,8 +697,11 @@ class SpottyDownloader:
                 self.cond.notify_all()
             return eligible
 
-    def reusable(self):
-        if not self.identity_valid():
+    def reusable(self, account_identity=_UNSET):
+        if account_identity is _UNSET:
+            if not self.identity_valid():
+                return False
+        elif account_identity is None or account_identity != self.account_identity:
             return False
         with self.cond:
             if self.error or self.aborted:
@@ -556,15 +806,17 @@ class SpottyDownloader:
             self.cond.notify_all()
 
     def _wait_for_room(self, attempt_state, attempt_state_lock) -> None:
-        """Block the writer while it is too far ahead of the readers.
+        """Block the writer while the rolling RAM buffer is too far ahead or stopped idle.
 
-        Called before each stdout read (never inside the pcm_skip discard
-        loop).  While paused, the attempt watchdog ignores the lack of PCM
-        output; Spotty simply blocks on its full stdout pipe.  If Spotty exits
-        meanwhile, the next read returns EOF and the offset retry restarts it.
+        File-backed downloads are already bounded by the file store quota and
+        drain to completion without pausing, avoiding Spotty idle disconnects
+        and extra audio-key requests. Stopped incomplete file stores still
+        pause under _retained_idle until a replay needs further bytes.
         """
         with self.cond:
             if self.aborted:
+                return
+            if self._file_store is not None and not self._retained_idle:
                 return
             ahead = self._bytes_ahead_locked()
             if ahead < _BP_HIGH_BYTES and not self._retained_idle:
@@ -582,7 +834,7 @@ class SpottyDownloader:
             try:
                 while not self.aborted and not self.error and (
                     self._retained_idle
-                    or self._bytes_ahead_locked() > _BP_LOW_BYTES
+                    or (self._file_store is None and self._bytes_ahead_locked() > _BP_LOW_BYTES)
                 ):
                     if self._retained_until is not None:
                         remaining = self._retained_until - time.monotonic()
@@ -771,7 +1023,8 @@ class SpottyDownloader:
                 # read without allowing a stale attempt to kill a newer retry.
                 def _watch_attempt(attempt_process=attempt_process):
                     exit_logged = False
-                    while not attempt_done.wait(_WATCHDOG_POLL_SECONDS):
+                    wait_timeout = min(_WATCHDOG_POLL_SECONDS, _FIRST_REAL_PCM_TIMEOUT_SECONDS)
+                    while not attempt_done.wait(wait_timeout):
                         if self.aborted:
                             return
                         now = time.monotonic()
@@ -799,6 +1052,10 @@ class SpottyDownloader:
                             with attempt_state_lock:
                                 attempt_state["started_at"] = now
                                 attempt_state["last_output_at"] = now
+                            if retained is not None:
+                                wait_timeout = max(_WATCHDOG_POLL_SECONDS, min(1.0, retained - now))
+                            else:
+                                wait_timeout = 1.0
                             continue
                         with attempt_state_lock:
                             if attempt_state["timeout_reason"]:
@@ -821,16 +1078,22 @@ class SpottyDownloader:
                                         f"{self.track_id}; will restart on resume.",
                                         LOGDEBUG,
                                     )
+                            wait_timeout = max(_WATCHDOG_POLL_SECONDS, 0.25)
                             continue
                         with attempt_state_lock:
                             if attempt_state["timeout_reason"]:
                                 return
                             if attempt_state["bp_paused"]:
+                                wait_timeout = max(_WATCHDOG_POLL_SECONDS, 0.25)
                                 continue
                             if attempt_state["has_real_pcm"]:
                                 last_output = attempt_state["last_output_at"] or now
                                 elapsed = now - last_output
-                                if elapsed < _NO_PROGRESS_TIMEOUT_SECONDS:
+                                remaining_timeout = _NO_PROGRESS_TIMEOUT_SECONDS - elapsed
+                                if remaining_timeout > 0:
+                                    wait_timeout = max(
+                                        _WATCHDOG_POLL_SECONDS, min(1.0, remaining_timeout)
+                                    )
                                     continue
                                 attempt_state["timeout_reason"] = (
                                     f"no PCM progress for {elapsed:.1f}s"
@@ -838,7 +1101,11 @@ class SpottyDownloader:
                             else:
                                 started_at = attempt_state["started_at"] or now
                                 elapsed = now - started_at
-                                if elapsed < _FIRST_REAL_PCM_TIMEOUT_SECONDS:
+                                remaining_timeout = _FIRST_REAL_PCM_TIMEOUT_SECONDS - elapsed
+                                if remaining_timeout > 0:
+                                    wait_timeout = max(
+                                        _WATCHDOG_POLL_SECONDS, min(1.0, remaining_timeout)
+                                    )
                                     continue
                                 attempt_state["timeout_reason"] = (
                                     f"no real PCM within {elapsed:.1f}s"
@@ -1146,13 +1413,13 @@ class SpottyDownloader:
         if reclaimable >= self._TRIM_BATCH_BYTES:
             reclaim = reclaimable - (reclaimable % 4)
             if reclaim > 0:
-                del self._buffer[:reclaim]
+                self._buffer.drop_prefix(reclaim)
                 self._trim_offset += reclaim
         overflow = len(self._buffer) - self._MAX_UNREAD_TAIL_BYTES
         if overflow > 0 and not self._consumer_positions:
             drop = overflow - (overflow % 4)
             if drop > 0:
-                del self._buffer[:drop]
+                self._buffer.drop_prefix(drop)
                 self._trim_offset += drop
 
     def cleanup(self):
@@ -1220,20 +1487,45 @@ class SpottyCacheManager:
     _prebuffer_key = None
     _MAX_CACHE_BYTES = 64 * 1024 * 1024
     _MAX_FILE_BYTES = 256 * 1024 * 1024
+    _MAX_TMPFS_FILE_BYTES = 64 * 1024 * 1024
     _file_bytes = 0
+    _tmpfs_bytes = 0
     _quota_lock = threading.Lock()
 
     @classmethod
-    def _release_file(cls, capacity):
+    def _release_file(cls, capacity, is_tmpfs=False):
         with cls._quota_lock:
             cls._file_bytes -= capacity
+            if is_tmpfs:
+                cls._tmpfs_bytes -= capacity
 
     @classmethod
     def _open_store(cls, capacity):
+        use_tmpfs = False
         with cls._quota_lock:
             if capacity <= 0 or cls._file_bytes + capacity > cls._MAX_FILE_BYTES:
                 return None
             cls._file_bytes += capacity
+            if (
+                cls._tmpfs_bytes + capacity <= cls._MAX_TMPFS_FILE_BYTES
+                and _is_verified_tmpfs(_TMPFS_PCM_DIR)
+                and _tmpfs_has_space(_TMPFS_PCM_DIR, capacity)
+            ):
+                cls._tmpfs_bytes += capacity
+                use_tmpfs = True
+        if use_tmpfs:
+            try:
+                return _PCMFile(
+                    capacity,
+                    lambda cap: cls._release_file(cap, is_tmpfs=True),
+                    directory=_TMPFS_PCM_DIR,
+                )
+            except OSError:
+                with cls._quota_lock:
+                    cls._tmpfs_bytes -= capacity
+            except BaseException:
+                cls._release_file(capacity, is_tmpfs=True)
+                raise
         try:
             return _PCMFile(capacity, cls._release_file)
         except BaseException:
@@ -1266,12 +1558,13 @@ class SpottyCacheManager:
         cls, spotty: Spotty, track_id: str, duration_sec: float, start_byte: int,
         bitrate: str, norm: str, volume: int, wav_header: bytes, track_length: int,
         allow_abort_others: bool = True, request_byte=None, cancelled=None,
+        account_identity=_UNSET,
     ) -> SpottyDownloader:
         from spotty_audio_streamer import SpottyStreamSpec
 
         spec = SpottyStreamSpec(track_id, duration_sec, wav_header, track_length,
                                 bitrate, norm, _clamp_volume(volume))
-        identity = _account_identity(spotty)
+        identity = _account_identity(spotty) if account_identity is _UNSET else account_identity
         if identity is None:
             return None
         key = (track_id, start_byte)
@@ -1286,7 +1579,7 @@ class SpottyCacheManager:
                 existing = cls._instances.get(key)
             compatible = (
                 existing is not None and existing.matches(spec, identity)
-                and existing.reusable()
+                and existing.reusable(account_identity=identity)
                 and existing.start_byte + existing._trim_offset <= request_byte
             )
             candidate = existing if compatible else SpottyDownloader(
@@ -1357,9 +1650,14 @@ class SpottyCacheManager:
             return candidate
 
     @classmethod
-    def find_active_downloader(cls, track_id: str, stream_spec=None, spotty=None):
+    def find_active_downloader(
+        cls, track_id: str, stream_spec=None, spotty=None, account_identity=_UNSET
+    ):
         """Find healthy playback independently of the readable range."""
-        identity = _account_identity(spotty) if spotty is not None else None
+        if account_identity is not _UNSET:
+            identity = account_identity
+        else:
+            identity = _account_identity(spotty) if spotty is not None else None
         with cls._lock:
             candidates = [value for key, value in cls._instances.items() if key[0] == track_id]
         best = None
@@ -1367,7 +1665,12 @@ class SpottyCacheManager:
         for candidate in candidates:
             if stream_spec is not None and not candidate.matches(stream_spec, identity):
                 continue
-            if not candidate.reusable():
+            reusable_identity = (
+                identity
+                if (account_identity is not _UNSET or (spotty is not None and candidate.spotty is spotty))
+                else _UNSET
+            )
+            if not candidate.reusable(account_identity=reusable_identity):
                 continue
             with candidate.cond:
                 score = (
@@ -1379,20 +1682,40 @@ class SpottyCacheManager:
         return best
 
     @classmethod
-    def find_best_downloader(cls, track_id: str, request_byte: int, stream_spec=None, spotty=None):
-        identity = _account_identity(spotty) if spotty is not None else None
+    def find_best_downloader(
+        cls, track_id: str, request_byte: int, stream_spec=None, spotty=None,
+        account_identity=_UNSET,
+    ):
+        if account_identity is not _UNSET:
+            identity = account_identity
+        else:
+            identity = _account_identity(spotty) if spotty is not None else None
         with cls._lock:
             candidates = [value for key, value in cls._instances.items() if key[0] == track_id]
         best = None
+        best_rank = None
         for candidate in candidates:
             if stream_spec is not None and not candidate.matches(stream_spec, identity):
                 continue
-            if not candidate.reusable():
+            reusable_identity = (
+                identity
+                if (account_identity is not _UNSET or (spotty is not None and candidate.spotty is spotty))
+                else _UNSET
+            )
+            if not candidate.reusable(account_identity=reusable_identity):
                 continue
             with candidate.cond:
-                readable = candidate.start_byte + candidate._trim_offset <= request_byte
-            if readable and (best is None or candidate.start_byte > best.start_byte):
-                best = candidate
+                start = candidate.start_byte
+                readable = start + candidate._trim_offset <= request_byte
+                reach = start + candidate.written_bytes
+                covered = candidate.is_finished or request_byte <= reach
+            if not readable:
+                continue
+            # A downloader that already holds request_byte wins over a later start that does not.
+            # Without coverage, the smallest gap past the written bytes wins.
+            rank = (covered, start if covered else reach)
+            if best_rank is None or rank > best_rank:
+                best, best_rank = candidate, rank
         return best
 
     @classmethod

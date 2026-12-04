@@ -20,9 +20,10 @@ bottle._stderr = __bottle_stderr
 
 
 class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer):
-    # A track stream can stay open for minutes; it must not keep the service
-    # alive (or the port bound) after Kodi asks the service to stop.
+    # A track stream can stay open for minutes; daemon threads do not keep the
+    # service alive (or the port bound) after Kodi asks the service to stop.
     daemon_threads = True
+    request_queue_size = 32
 
 
 # Need this copy of 'bottle.WSGIRefServer' to add a 'shutdown' method, so we can do a
@@ -47,6 +48,8 @@ class MyWSGIRefServer(bottle.WSGIRefServer):
 
     def run(self, app) -> None:
         class FixedHandler(WSGIRequestHandler):
+            disable_nagle_algorithm = True
+
             # Prevent reverse DNS lookups.
             def address_string(self) -> str:
                 return self.client_address[0]
