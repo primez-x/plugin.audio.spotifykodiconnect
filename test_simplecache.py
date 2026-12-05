@@ -137,6 +137,31 @@ class SimpleCacheTests(unittest.TestCase):
         self.cache.close()
         self.assertEqual(1, len(closed), "close() closes the thread-local connection")
 
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc")
+    def test_connections_of_finished_threads_are_released(self):
+        import threading
+
+        def open_database_handles():
+            count = 0
+            for name in os.listdir("/proc/self/fd"):
+                try:
+                    count += "simplecache.db" in os.readlink(os.path.join("/proc/self/fd", name))
+                except OSError:
+                    pass
+            return count
+
+        self.cache.set("spotify.relation.a", "1", mem_cache=False)
+        baseline = open_database_handles()
+        for _ in range(30):
+            worker = threading.Thread(
+                target=lambda: self.cache.get("spotify.relation.a", mem_cache=False)
+            )
+            worker.start()
+            worker.join()
+        # At most the main thread and the last finished thread keep a connection.
+        self.assertLessEqual(len(self.cache._connections), 2)
+        self.assertLessEqual(open_database_handles(), 2 * baseline)
+
     def test_execute_sql_handles_unavailable_database(self):
         self.cache._get_database = lambda: None
         self.assertIsNone(self.cache._execute_sql("SELECT 1"))

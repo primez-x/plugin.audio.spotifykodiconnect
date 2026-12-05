@@ -160,6 +160,10 @@ def join_background_threads() -> None:
 
 DYNAMIC_PAGE_LIMIT = 50
 PLAYLIST_ITEMS_PAGE_LIMIT = 100
+# Spotify documents 50 as the maximum for playlist items. A page request for
+# more can fail with HTTP 400; the limit then drops to this value for good.
+PLAYLIST_ITEMS_SAFE_LIMIT = 50
+_playlist_items_limit = PLAYLIST_ITEMS_PAGE_LIMIT
 PLAYLIST_ITEMS_FIELDS = (
     "items(track(id,uri,name,duration_ms,popularity,track_number,disc_number,"
     "linked_from(id,uri),artists(id,name),"
@@ -167,6 +171,10 @@ PLAYLIST_ITEMS_FIELDS = (
 )
 PLAYLIST_CURATED_CACHE_EXPIRATION = datetime.timedelta(seconds=300)
 SWR_BUSY_PREFIX = "Spotify.SWR."
+# Window property with the time of the last refresh a revalidation caused. A
+# server that sends a new snapshot id on every call must not refresh in a loop.
+SWR_LAST_PREFIX = "Spotify.SWR.Last."
+SWR_REFRESH_MIN_SECS = 60
 DYNAMIC_PAGING_COMPLETE_KEY = "_dynamic_paging_complete"
 DYNAMIC_PAGING_LOADED_KEY = "_dynamic_paging_loaded"
 DYNAMIC_PAGING_BUSY_PREFIX = "Spotify.DynamicPaging."
@@ -2224,6 +2232,19 @@ class PluginContent:
     def __get_playlist_items_page(
         self, playlist_id: str, offset: int = 0, limit: int = 50
     ) -> List[Dict[str, Any]]:
+        global _playlist_items_limit
+        limit = min(limit, _playlist_items_limit)
+        try:
+            return self.__request_playlist_items(playlist_id, offset, limit)
+        except Exception as exc:
+            if getattr(exc, "http_status", None) != 400 or limit <= PLAYLIST_ITEMS_SAFE_LIMIT:
+                raise
+            _playlist_items_limit = PLAYLIST_ITEMS_SAFE_LIMIT
+            return self.__request_playlist_items(playlist_id, offset, PLAYLIST_ITEMS_SAFE_LIMIT)
+
+    def __request_playlist_items(
+        self, playlist_id: str, offset: int, limit: int
+    ) -> List[Dict[str, Any]]:
         try:
             result = self.__spotipy.playlist_items(
                 playlist_id,
@@ -2243,6 +2264,25 @@ class PluginContent:
                 offset=offset,
             )
         return result.get("items") or []
+
+    def __get_playlist_items_span(
+        self, playlist_id: str, offset: int, total: int, span: int = PLAYLIST_ITEMS_PAGE_LIMIT
+    ) -> List[Dict[str, Any]]:
+        """Return the rows from offset up to span rows, as the server returns them.
+
+        A server may return fewer rows than asked. The next request then starts
+        at the first missing row, so no row between two pages is skipped.
+        """
+        rows: List[Dict[str, Any]] = []
+        end = min(offset + span, total)
+        while offset + len(rows) < end:
+            page = self.__get_playlist_items_page(
+                playlist_id, offset=offset + len(rows), limit=end - offset - len(rows)
+            )
+            if not page:
+                break
+            rows += page
+        return rows
 
     def __prepare_playlist_items_page(
         self,
@@ -2285,9 +2325,7 @@ class PluginContent:
                 persisted[0] = len(all_items)
 
             def _fetch(page_offset: int):
-                raw = self.__get_playlist_items_page(
-                    playlist["id"], offset=page_offset, limit=PLAYLIST_ITEMS_PAGE_LIMIT
-                )
+                raw = self.__get_playlist_items_span(playlist["id"], page_offset, total)
                 return raw, (self.__prepare_playlist_items_page(playlist, raw) if raw else [])
 
             try:
@@ -2539,9 +2577,7 @@ class PluginContent:
             )
         if loaded < total:
             def _fetch(page_offset: int):
-                raw = self.__get_playlist_items_page(
-                    playlist["id"], offset=page_offset, limit=PLAYLIST_ITEMS_PAGE_LIMIT
-                )
+                raw = self.__get_playlist_items_span(playlist["id"], page_offset, total)
                 return raw, (self.__prepare_playlist_items_page(playlist, raw) if raw else [])
 
             for _page_offset, (raw_items, prepared) in self.__iter_pages_in_order(
@@ -2576,6 +2612,7 @@ class PluginContent:
         self, playlist_id: str, cached_head: Dict[str, Any], target_url: str
     ) -> None:
         prop_key = f"{SWR_BUSY_PREFIX}playlist.{playlist_id}"
+        last_key = f"{SWR_LAST_PREFIX}playlist.{playlist_id}"
         if self.__win.getProperty(prop_key):
             return
         self.__win.setProperty(prop_key, "busy")
@@ -2591,6 +2628,13 @@ class PluginContent:
                 new_total = int((summary.get("tracks") or {}).get("total") or 0)
                 if new_snapshot == old_snapshot and new_total == old_total:
                     return
+                try:
+                    last_refresh = float(self.__win.getProperty(last_key) or 0)
+                except ValueError:
+                    last_refresh = 0.0
+                if time.time() - last_refresh < SWR_REFRESH_MIN_SECS:
+                    return
+                self.__win.setProperty(last_key, str(time.time()))
                 self.__get_playlist_details(playlist_id)
                 self.__refresh_active_listing(target_url)
             except Exception as exc:

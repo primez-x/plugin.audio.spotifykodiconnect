@@ -33,6 +33,7 @@ class FakeKodi:
         self.focused = focused
         self.starts = starts
         self.calls = []
+        self.refreshes = 0
         self.guard_depth = 0
         self.unguarded_edits = []
 
@@ -152,7 +153,13 @@ class PlayInQueueTests(unittest.TestCase):
         play_queue.build_stream_url = lambda track_id, ms: f"http://127.0.0.1:52309/track/{track_id}/{ms}ms.xwav"
         play_queue.bind_stream_item = lambda li, track_id, owner: None
         play_queue.mark_original_complete = lambda owner: kodi.calls.append(("complete", owner))
-        for name, module in (("xbmc", xbmc), ("xbmcgui", xbmcgui), ("play_queue", play_queue)):
+        utils = types.ModuleType("utils")
+
+        def refresh_addon():
+            kodi.refreshes += 1
+
+        utils.refresh_addon = refresh_addon
+        for name, module in (("xbmc", xbmc), ("xbmcgui", xbmcgui), ("play_queue", play_queue), ("utils", utils)):
             sys.modules[name] = module
             self.addCleanup(sys.modules.pop, name, None)
         if LIB_DIR not in sys.path:
@@ -247,6 +254,14 @@ class PlayInQueueTests(unittest.TestCase):
         kodi = FakeKodi(listing=[song(t) for t in "abc"], starts=False)
         self.click(kodi, 1, "b", size=3)
         self.assertEqual(["clear", "add", "play", "complete"], [call[0] for call in kodi.calls])
+
+    def test_every_click_refreshes_the_addon_handle_for_a_reused_interpreter(self):
+        kodi = FakeKodi(listing=[song(t) for t in "abc"])
+        module = self.install(kodi)
+        query = f"?action=play_in_queue&position=1&size=3&track=b&ms=1000&list={LIST}"
+        module.run(query)
+        module.run(query)
+        self.assertEqual(2, kodi.refreshes)
 
     def test_invalid_click_changes_nothing(self):
         kodi = FakeKodi([song("a")])

@@ -122,6 +122,10 @@ def _play_and_load_list(query, listing, track_id, duration_ms, position, size, p
 
 
 def run(query):
+    # A reused interpreter gets no settings change event: open a fresh add-on handle per click.
+    import utils
+
+    utils.refresh_addon()
     params = {key: values[0] for key, values in parse_qs(query.lstrip("?")).items()}
     listing = params.get("list", "")
     track_id = params.get("track", "")

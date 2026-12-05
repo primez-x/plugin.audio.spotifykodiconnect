@@ -1339,6 +1339,106 @@ class PlaylistFastPathTests(unittest.TestCase):
         self.assertEqual(150, len(items))
         self.assertFalse(head["tracks"]["_dynamic_paging_complete"])
 
+    def test_background_paging_keeps_every_track_when_the_server_clamps_pages_to_50(self):
+        class ClampingSpotify(FakeSpotify):
+            def playlist_items(self, playlist_id, market=None, fields="", limit=50, offset=0):
+                return super().playlist_items(playlist_id, market, fields, min(limit, 50), offset)
+
+        spotify = ClampingSpotify(RecordingPlayer.events, total=1150)
+        content, key, _writes = self._run_playlist_continuation(spotify)
+
+        head, items = read_chunked(content.cache, key)
+        self.assertEqual(1150, len(items))
+        self.assertEqual(
+            [f"track-{i}" for i in range(1150)], [item["id"] for item in items]
+        )
+        self.assertTrue(head["tracks"]["_dynamic_paging_complete"])
+
+    def test_background_paging_falls_back_to_50_when_the_server_rejects_100(self):
+        limits = []
+
+        class RejectingSpotify(FakeSpotify):
+            def playlist_items(self, playlist_id, market=None, fields="", limit=50, offset=0):
+                limits.append(limit)
+                if limit > 50:
+                    error = RuntimeError("Bad Request")
+                    error.http_status = 400
+                    raise error
+                return super().playlist_items(playlist_id, market, fields, limit, offset)
+
+        spotify = RejectingSpotify(RecordingPlayer.events, total=450)
+        content, key, _writes = self._run_playlist_continuation(spotify)
+
+        head, items = read_chunked(content.cache, key)
+        self.assertEqual(450, len(items))
+        self.assertTrue(head["tracks"]["_dynamic_paging_complete"])
+        self.assertEqual(1, [limit > 50 for limit in limits].count(True), "100 is tried once")
+
+    def test_play_playlist_paging_falls_back_to_50_when_the_server_rejects_100(self):
+        class RejectingSpotify(FakeSpotify):
+            def playlist_items(self, playlist_id, market=None, fields="", limit=50, offset=0):
+                if limit > 50:
+                    error = RuntimeError("Bad Request")
+                    error.http_status = 400
+                    raise error
+                return super().playlist_items(playlist_id, market, fields, limit, offset)
+
+        content = self.build_content(RejectingSpotify(RecordingPlayer.events, total=230))
+        content.play_playlist()
+        DeferredThread.started_targets[0]()
+
+        win = self._play_queue_window()
+        self.assertEqual("230", win.getProperty("Spotify.PlayQueue.OriginalLoaded"))
+
+    def test_a_failed_page_that_is_not_a_bad_request_still_fails(self):
+        class BrokenSpotify(FakeSpotify):
+            def playlist_items(self, playlist_id, market=None, fields="", limit=50, offset=0):
+                raise RuntimeError("network")
+
+        content = self.build_content(BrokenSpotify(RecordingPlayer.events))
+        with self.assertRaises(RuntimeError):
+            content._PluginContent__get_playlist_items_page("playlist-1", offset=0, limit=100)
+
+    def test_background_revalidation_refreshes_a_playlist_once_per_minute(self):
+        class ChurningSpotify(FakeSpotify):
+            """Every summary carries a new snapshot id, as a broken server would send."""
+
+            summaries = 0
+
+            def playlist(self, playlist_id, fields="", market=None):
+                self.summaries += 1
+                summary = super().playlist(playlist_id, fields, market)
+                summary["snapshot_id"] = f"snapshot-new-{self.summaries}"
+                return summary
+
+        spotify = ChurningSpotify(RecordingPlayer.events, total=75)
+        content = self.build_content(spotify)
+        target_url = self.set_active_listing(content)
+        commands = []
+        self.plugin_content.xbmc.executebuiltin = commands.append
+        loads = []
+        content._PluginContent__get_playlist_details = loads.append
+        cached_head = {"snapshot_id": "snapshot-1", "tracks": {"total": 75}}
+        clock = [1000.0]
+        real_time = self.plugin_content.time
+        self.addCleanup(setattr, self.plugin_content, "time", real_time)
+        self.plugin_content.time = types.SimpleNamespace(
+            time=lambda: clock[0], monotonic=real_time.monotonic
+        )
+
+        for _ in range(3):
+            content._PluginContent__revalidate_playlist_in_background(
+                "playlist-1", cached_head, target_url
+            )
+        self.assertEqual(["Container.Refresh"], commands, "a churning snapshot refreshes once")
+        self.assertEqual(1, len(loads))
+
+        clock[0] += 61
+        content._PluginContent__revalidate_playlist_in_background(
+            "playlist-1", cached_head, target_url
+        )
+        self.assertEqual(["Container.Refresh"] * 2, commands, "a later change refreshes again")
+
     def test_continuation_skips_while_rate_limited(self):
         events = RecordingPlayer.events
         spotify = FakeSpotify(events, total=75)

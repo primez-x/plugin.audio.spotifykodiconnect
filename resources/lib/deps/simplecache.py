@@ -73,6 +73,7 @@ class SimpleCache(object):
         self._local = threading.local()
         self._conn_lock = threading.Lock()
         self._connections = []
+        self._connection_threads = {}  # id(conn) -> thread that owns the connection
         self._orphaned = []
         self._dbfile = None
         self._log_msg("Initialized")
@@ -100,6 +101,7 @@ class SimpleCache(object):
         with self._conn_lock:
             conns = list(self._connections)
             self._connections.clear()
+            self._connection_threads.clear()
         for conn in conns:
             try:
                 conn.close()
@@ -568,6 +570,27 @@ class SimpleCache(object):
         except OSError:
             return None
 
+    def _register_connection(self, conn):
+        # Caller holds _conn_lock.
+        self._connections.append(conn)
+        self._connection_threads[id(conn)] = threading.current_thread()
+
+    def _close_finished_thread_connections(self):
+        '''close the connections of worker threads that have ended (they would hold a file handle until close())'''
+        with self._conn_lock:
+            finished = [conn for conn in self._connections
+                        if not self._connection_threads[id(conn)].is_alive()]
+            for conn in finished:
+                self._connections.remove(conn)
+                del self._connection_threads[id(conn)]
+        for conn in finished:
+            try:
+                conn.close()
+            except Exception:
+                # sqlite3 refuses a close from another thread; the handle
+                # closes when the last reference to the connection goes.
+                pass
+
     def _drop_thread_connection(self, close_handle=True):
         conn = getattr(self._local, "conn", None)
         self._local.conn = None
@@ -579,6 +602,7 @@ class SimpleCache(object):
                     self._connections.remove(conn)
                 except ValueError:
                     pass
+                self._connection_threads.pop(id(conn), None)
             if close_handle:
                 try:
                     conn.close()
@@ -603,6 +627,7 @@ class SimpleCache(object):
             self._drop_thread_connection(close_handle=not replaced)
         elif conn is not None:
             self._drop_thread_connection()
+        self._close_finished_thread_connections()
         conn = self._get_database()
         if conn is None:
             return None
@@ -613,7 +638,7 @@ class SimpleCache(object):
                 except Exception:
                     pass
                 return None
-            self._connections.append(conn)
+            self._register_connection(conn)
         self._local.conn = conn
         self._local.custom_factory = custom_factory
         self._local.file_sig = self._file_signature(self._get_database_file()) if custom_factory is None else None
@@ -644,7 +669,7 @@ class SimpleCache(object):
         if conn is None:
             return False
         with self._conn_lock:
-            self._connections.append(conn)
+            self._register_connection(conn)
         self._local.conn = conn
         self._local.custom_factory = self.__dict__.get("_get_database")
         self._local.file_sig = self._file_signature(dbfile)
