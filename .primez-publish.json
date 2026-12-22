@@ -5,6 +5,7 @@
     ["python3", "-m", "unittest", "test_bottle_manager"],
     ["python3", "-m", "unittest", "test_cache_checksums"],
     ["python3", "-m", "unittest", "test_http_spotty_audio_streamer"],
+    ["python3", "-m", "unittest", "test_invoker_update"],
     ["python3", "-m", "unittest", "test_listing_timing"],
     ["python3", "-m", "unittest", "test_main_service_osd"],
     ["python3", "-m", "unittest", "test_play_in_queue"],

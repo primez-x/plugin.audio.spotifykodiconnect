@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='utf-8'?>
-<addon id="plugin.audio.spotifykodiconnect" version="1.5.2" name="SpotifyKodiConnect" provider-name="primez-x">
+<addon id="plugin.audio.spotifykodiconnect" version="1.5.3" name="SpotifyKodiConnect" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0" />
         <import addon="xbmc.addon" version="18.9.701" />
@@ -20,7 +20,10 @@
         <description lang="en_GB">Unofficial Spotify music plugin for Kodi. Improves on the original Spotify addon with consistent album/artist art in all views (including playlists), correct metadata tags, and background loading so navigation and playback feel smooth. Requires Spotify Premium.</description>
         <disclaimer lang="en_GB">This product uses the SPOTIFY WEB API but is not endorsed, certified or otherwise approved in any way by Spotify. Spotify is the registered trademark of Spotify AB.</disclaimer>
         <source>https://github.com/primez-x/plugin.audio.spotifykodiconnect</source>
-        <news>v1.5.2
+        <news>v1.5.3
+- Use the new version directly after an update. Until now, menus and song clicks could run the previous version until Kodi restarted.
+
+v1.5.2
 - Long playlists no longer skip songs when Spotify returns shorter pages than asked. If Spotify rejects a larger page, the add-on switches to smaller pages.
 - Clicking a song uses your current add-on settings in a reused Kodi Python session, and the playlist list refreshes at most once a minute when Spotify reports repeated changes.
 - Finished background tasks release their cache file handles, so long sessions use fewer open files.
